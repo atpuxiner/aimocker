@@ -1,0 +1,1168 @@
+"""aimocker 全接口冒烟测试（pytest）
+
+每个用例是一个字典，包含 title / url / payload / expect / media / verify 等字段。
+被测服务由 pytest 夹具按需启动与清理，无需手动启动。
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from PIL import Image
+
+TIMEOUT = 10
+IMAGE_FORMATS = {
+    "jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+    "gif": ("image/gif", b"GIF8"),
+    "bmp": ("image/bmp", b"BM"),
+    "tiff": ("image/tiff", b"II*\x00"),
+    "tif": ("image/tiff", b"II*\x00"),
+    "webp": ("image/webp", b"RIFF"),
+}
+AUDIO_FORMATS = {
+    "mp3": "audio/mpeg",
+    "opus": "audio/ogg",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "pcm": "audio/pcm",
+}
+VIDEO_FORMATS = {
+    "mp4": ("video/mp4", b"ftyp"),
+    "webm": ("video/webm", b"\x1a\x45\xdf\xa3"),
+    "mov": ("video/quicktime", b"ftyp"),
+}
+ROUTES = {
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/images/generations",
+    "/v1/audio/speech",
+    "/v1/videos/generations",
+    "/media/{name}",
+    "/health",
+}
+PRESENT = object()  # expect.json 中表示该字段存在（值可为任意，含 None）
+_ABSENT = object()
+
+
+def no_window_kwargs(**extra: Any) -> dict[str, Any]:
+    """Windows 下隐藏子进程控制台，避免闪出 cmd 窗口。"""
+    return ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}) | extra
+
+
+def stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    """终止临时子进程并回收。"""
+    if proc.poll() is None:
+        proc.terminate()
+        with suppress(subprocess.SubprocessError):
+            proc.wait(timeout=5)
+        if proc.poll() is None:
+            proc.kill()
+            with suppress(subprocess.SubprocessError):
+                proc.wait(timeout=3)
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_health(url: str, timeout: float = 12.0) -> bool:
+    """轮询 /health，确认返回的是 aimocker 服务。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with suppress(OSError), urllib.request.urlopen(url, timeout=0.5) as resp:
+            if '"aimocker"' in resp.read().decode("utf-8", "replace"):
+                return True
+        time.sleep(0.1)
+    return False
+
+
+def start_temp_server(*args: str) -> tuple[str, subprocess.Popen[bytes]]:
+    """在空闲端口临时启动前台服务，返回 (base_url, proc)。"""
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    cmd = [
+        sys.executable,
+        "-m",
+        "aimocker",
+        "start",
+        "--foreground",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *args,
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AIMOCKER_")}
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **no_window_kwargs(),
+    )
+    try:
+        if not wait_health(f"{base_url}/health"):
+            raise RuntimeError(f"临时服务未就绪：{' '.join(cmd)}")
+    except BaseException:
+        stop_proc(proc)
+        raise
+    return base_url, proc
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def is_len(n: int) -> Callable[[Any], bool]:
+    def fn(v: Any) -> bool:
+        return isinstance(v, str) and len(v) == n
+
+    fn.__name__ = f"len={n}"
+    return fn
+
+
+def ends_with(suffix: str) -> Callable[[Any], bool]:
+    def fn(v: Any) -> bool:
+        return isinstance(v, str) and v.endswith(suffix)
+
+    fn.__name__ = f"ends_with({suffix!r})"
+    return fn
+
+
+def in_body(prefixes: bytes | tuple[bytes, ...], *, head: int = 64) -> Callable[[bytes], None]:
+    def fn(raw: bytes) -> None:
+        check(
+            any(p in raw[:head] for p in ((prefixes,) if isinstance(prefixes, bytes) else prefixes)),
+            f"文件前缀异常：{raw[:head]!r}",
+        )
+
+    fn.__name__ = "in_body(...)"
+    return fn
+
+
+@dataclass
+class Resp:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def json(self) -> dict:
+        return json.loads(self.body.decode("utf-8"))
+
+    def header(self, name: str) -> str:
+        return next((v for k, v in self.headers.items() if k.lower() == name.lower()), "")
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", "replace")
+
+
+class Client:
+    def __init__(self, base_url: str, api_key: str = ""):
+        self.base_url, self.api_key = base_url.rstrip("/"), api_key
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        *,
+        auth: bool = True,
+        headers: dict[str, str] | None = None,
+    ) -> Resp:
+        url = path if path.startswith("http") else self.base_url + path
+        h = dict(headers or {})
+        if body is not None:
+            h.setdefault("Content-Type", "application/json")
+        if auth and self.api_key and url.startswith(f"{self.base_url}/v1/"):
+            h["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(url, data=body, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                return Resp(r.status, dict(r.headers), r.read())
+        except urllib.error.HTTPError as exc:
+            return Resp(exc.code, dict(exc.headers), exc.read())
+
+    def get(self, path: str, *, auth: bool = True) -> Resp:
+        return self.request("GET", path, auth=auth)
+
+    def post(
+        self, path: str, payload: dict | bytes, *, auth: bool = True, headers: dict[str, str] | None = None
+    ) -> Resp:
+        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return self.request("POST", path, body, auth=auth, headers=headers)
+
+
+def sse_events(text: str) -> list[tuple[str, str]]:
+    """解析 SSE 块为 (event, data) 列表。"""
+    out: list[tuple[str, str]] = []
+    for block in text.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
+        if fields:
+            out.append((fields.get("event", "message"), fields.get("data", "")))
+    return out
+
+
+def get_path(data: Any, path: str) -> Any:
+    """按点分路径取值，支持 list 下标。"""
+    cur = data
+    for part in path.split("."):
+        cur = cur[int(part)] if isinstance(cur, list) else cur[part]
+    return cur
+
+
+def check_media(c: Client, r: Resp, spec: dict[str, Any]) -> None:
+    """校验响应中的媒体 URL 或 b64_json 内容。"""
+    data = r.json()
+    path = spec.get("path")
+    if path is None:
+        for candidate in ("url", "data.0.url", "b64_json", "data.0.b64_json"):
+            with suppress(KeyError, IndexError, TypeError, ValueError):
+                get_path(data, candidate)
+                path = candidate
+                break
+    check(path is not None, "响应中未找到 url / b64_json")
+    value = get_path(data, path)
+    check(isinstance(value, str), f"媒体字段 {path} 不是字符串：{value!r}")
+    if "b64_json" in path:
+        raw = base64.b64decode(value)
+    else:
+        m = c.get(value, auth=False)
+        check(m.status == 200, f"媒体下载失败：{m.status}")
+        if "content_type" in spec:
+            check(spec["content_type"] in m.header("Content-Type"), f"Content-Type={m.header('Content-Type')!r} 异常")
+        raw = m.body
+    if "magic" in spec:
+        check(raw.startswith(spec["magic"]), f"文件头异常：{raw[:16]!r}")
+    if "size" in spec:
+        with Image.open(io.BytesIO(raw)) as img:
+            check(img.size == spec["size"], f"尺寸 {img.size} != {spec['size']}")
+    if "min_len" in spec:
+        check(len(raw) >= spec["min_len"], f"内容过短：{len(raw)} < {spec['min_len']}")
+    if "len_eq" in spec:
+        check(len(raw) == spec["len_eq"], f"内容长度 {len(raw)} != {spec['len_eq']}")
+    if "check" in spec:
+        spec["check"](raw)
+
+
+def run_case(c: Client, s: dict[str, Any], case: dict[str, Any]) -> str:
+    """按字典描述执行单个用例。"""
+    if (skip := case.get("skip_if")) and (reason := skip(c, s)):
+        pytest.skip(reason)
+    if run := case.get("run"):
+        return run(c, s)
+    payload = case.get("payload")
+    method = case.get("method", "POST" if payload is not None else "GET")
+    body = (
+        payload
+        if isinstance(payload, bytes)
+        else (json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None)
+    )
+    start = time.monotonic()
+    r = c.request(method, case["url"], body=body, auth=case.get("auth", True), headers=case.get("headers"))
+    elapsed = time.monotonic() - start
+    expect = case.get("expect", {})
+    want_status = expect.get("status", 200)
+    allowed = (want_status,) if isinstance(want_status, int) else want_status
+    check(r.status in allowed, f"状态码 {r.status}，期望 {allowed}：{r.text()[:200]}")
+    for name, want in expect.get("headers", {}).items():
+        actual = r.header(name)
+        check((want(actual) if callable(want) else actual == want), f"响应头 {name}={actual!r}，期望 {want!r}")
+    if "min_elapsed" in case:
+        check(elapsed >= case["min_elapsed"], f"耗时 {elapsed:.2f}s < {case['min_elapsed']}s")
+    if "json" in expect:
+        data = r.json()
+        for path, want in expect["json"].items():
+            try:
+                actual = get_path(data, path)
+            except (KeyError, IndexError, TypeError, ValueError):
+                actual = _ABSENT
+            check(actual is not _ABSENT, f"json 缺少字段 {path}")
+            if want is PRESENT:
+                continue
+            check((want(actual) if callable(want) else actual == want), f"json {path}={actual!r}，期望 {want!r}")
+    body_contains = expect.get("body_contains")
+    if body_contains:
+        for sub in [body_contains] if isinstance(body_contains, str) else body_contains:
+            check(sub in r.text(), f"响应体不含 {sub!r}")
+    if "body_prefix" in expect:
+        prefixes = expect["body_prefix"]
+        check(
+            any(r.body.startswith(p) for p in ((prefixes,) if isinstance(prefixes, bytes) else prefixes)),
+            f"响应体前缀异常：{r.body[:16]!r}",
+        )
+    if "media" in case:
+        check_media(c, r, case["media"])
+    detail = case.get("detail", "")
+    if verify := case.get("verify"):
+        detail = verify(c, r, s) or detail
+    return detail
+
+
+# ---------- 少数需要多请求 / 解析 SSE / 解 base64 的用例回调 ----------
+
+
+def check_openapi(c: Client, s: dict[str, Any]) -> str:
+    r = c.get("/openapi.json")
+    if r.status == 404:
+        s["docs"] = False
+        pytest.skip("已通过 --disable-docs 关闭文档")
+    s["docs"] = True
+    paths = set(r.json().get("paths") or {})
+    check(r.status == 200 and paths >= ROUTES, f"缺少路由：{ROUTES - paths}")
+    return f"{len(paths)} 个路由"
+
+
+def check_docs(c: Client, s: dict[str, Any]) -> str:
+    if "docs" not in s:
+        s["docs"] = c.get("/openapi.json").status != 404
+    r = c.get("/docs")
+    check(r.status == (200 if s["docs"] else 404), f"状态码 {r.status}，docs={s['docs']}")
+    if s["docs"]:
+        check("swagger-ui" in r.text(), "未返回 Swagger UI 页面")
+    return "swagger-ui" if s["docs"] else "已关闭"
+
+
+def check_auth(c: Client, s: dict[str, Any]) -> str:
+    payload = {"model": "mock-text", "messages": [{"role": "user", "content": "测试"}]}
+    r = c.post("/v1/chat/completions", payload, auth=False)
+    check(r.status == 401 and r.header("WWW-Authenticate") == "Bearer", f"无 Key 应 401，实际 {r.status}")
+    check(r.json().get("error", {}).get("code") == "invalid_api_key", "OpenAI 风格错误体异常")
+    r = c.post("/v1/messages", payload, auth=False)
+    check(
+        r.status == 401 and r.json().get("error", {}).get("type") == "authentication_error", "Anthropic 风格错误体异常"
+    )
+    r = c.post("/v1/messages", payload, auth=False, headers={"x-api-key": c.api_key})
+    check(r.status == 200 and c.get("/health").status == 200, "x-api-key 或 /health 认证异常")
+    return "401 双风格错误体 / Bearer / x-api-key"
+
+
+def check_start_configs(c: Client, s: dict[str, Any]) -> str:
+    """验证 start --*-config 与 AIMOCKER_*_CONFIG 环境变量 JSON 覆盖默认参数。"""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("AIMOCKER_")},
+        "AIMOCKER_AUDIO_CONFIG": '{"seconds": 0.5, "format": "wav"}',
+        "AIMOCKER_VIDEO_CONFIG": '{"fps": 6, "frames": 12}',
+    }
+    cmd = [
+        sys.executable,
+        "-m",
+        "aimocker",
+        "start",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--text-config",
+        '{"chars": 12}',
+        "--image-config",
+        '{"width": 64, "height": 48, "format": "webp"}',
+    ]
+    proc = subprocess.Popen(
+        cmd, env=env, **no_window_kwargs(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    )
+    try:
+        sub = Client(f"http://127.0.0.1:{port}", "")
+        if not wait_health(f"{sub.base_url}/health"):
+            raise AssertionError("临时服务未就绪")
+        r = sub.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        check(r.status == 200 and len(r.json()["choices"][0]["message"]["content"]) == 12, "--text-config 未生效")
+        r = sub.post("/v1/images/generations", {"prompt": "cat"})
+        item = r.json()["data"][0]
+        check(item["url"].endswith(".webp") and sub.get(item["url"]).body.startswith(b"RIFF"), "--image-config 未生效")
+        r = sub.post("/v1/audio/speech", {"input": "hi"})
+        check(
+            r.json()["url"].endswith(".wav") and r.header("X-Audio-Duration-Ms") == "500",
+            "AIMOCKER_AUDIO_CONFIG 未生效",
+        )
+        r = sub.post("/v1/videos/generations", {"prompt": "go"})
+        check(
+            r.json()["data"][0]["duration_ms"] == 2000 and r.header("X-Video-Duration-Ms") == "2000",
+            "AIMOCKER_VIDEO_CONFIG 未生效",
+        )
+    finally:
+        stop_proc(proc)
+    return "CLI 与环境变量 JSON 配置"
+
+
+def check_chat_stream(c: Client, r: Resp, s: dict[str, Any]) -> str:
+    check("text/event-stream" in r.header("Content-Type"), f"Content-Type={r.header('Content-Type')}")
+    events = sse_events(r.text())
+    check(events and events[-1][1] == "[DONE]", "缺少 [DONE]")
+    chunks = [json.loads(data) for _, data in events if data != "[DONE]"]
+    check(chunks and all(x["object"] == "chat.completion.chunk" for x in chunks), "chunk 结构异常")
+    check(chunks[-1]["choices"][0]["finish_reason"] == "stop", "缺少 finish_reason=stop")
+    return f"{len(chunks)} 个 chunk"
+
+
+def check_messages_stream(c: Client, r: Resp, s: dict[str, Any]) -> str:
+    check("text/event-stream" in r.header("Content-Type"), f"Content-Type={r.header('Content-Type')}")
+    events = sse_events(r.text())
+    names = [name for name, _ in events]
+    check("message_start" in names and "content_block_delta" in names and "message_stop" in names, f"事件缺失：{names}")
+    check(json.loads(events[0][1])["message"]["usage"]["input_tokens"] > 0, "message_start 缺少 input_tokens")
+    delta = json.loads(next(data for name, data in events if name == "message_delta"))
+    check(delta["usage"]["output_tokens"] > 0, "message_delta 缺少 output_tokens")
+    return f"{len(events)} 个事件"
+
+
+def check_b64_images(n: int, size: tuple[int, int]) -> Callable[[Client, Resp, dict[str, Any]], str]:
+    def _check(c: Client, r: Resp, s: dict[str, Any]) -> str:
+        items = r.json()["data"]
+        check(len(items) == n, f"n={n} 未生效，实际 {len(items)}")
+        for item in items:
+            with Image.open(io.BytesIO(base64.b64decode(item["b64_json"]))) as img:
+                check(img.size == size, f"图片尺寸异常：{img.size} != {size}")
+        return f"{n} × {size[0]}x{size[1]}"
+
+    return _check
+
+
+# ---------- 用例数据 ----------
+
+
+def _image_format_cases() -> list[dict[str, Any]]:
+    cases = []
+    for fmt, (media_type, magic) in IMAGE_FORMATS.items():
+        ext = "jpg" if fmt == "jpeg" else fmt
+        spec: dict[str, Any] = {"content_type": media_type, "magic": magic, "size": (64, 48)}
+        if fmt == "webp":
+            spec["check"] = lambda raw: check(raw[8:12] == b"WEBP", "WebP 文件头异常")
+        cases.append(
+            {
+                "title": f"POST /v1/images/generations — {fmt}",
+                "url": "/v1/images/generations",
+                "payload": {
+                    "prompt": "一只猫",
+                    "output_config": {"width": 64, "height": 48, "format": fmt, "response_format": "url"},
+                },
+                "expect": {"json": {"data.0.url": ends_with(f".{ext}")}},
+                "media": spec,
+                "detail": f"{media_type} / 64x48",
+            }
+        )
+    return cases
+
+
+def _audio_format_cases() -> list[dict[str, Any]]:
+    return [
+        {
+            "title": f"POST /v1/audio/speech — {fmt}",
+            "url": "/v1/audio/speech",
+            "payload": {"input": "测试", "output_config": {"seconds": 0.2, "format": fmt}},
+            "expect": {
+                "headers": {"X-Audio-Duration-Ms": "200"},
+                "json": {"url": ends_with(f".{fmt}"), "duration_ms": 200},
+            },
+            "media": {
+                "content_type": media_type,
+                "min_len": 100,
+                **({"check": lambda raw: check(raw.startswith(b"RIFF"), "WAV 头异常")} if fmt == "wav" else {}),
+            },
+            "detail": f"{media_type} / 0.2s",
+        }
+        for fmt, media_type in AUDIO_FORMATS.items()
+    ]
+
+
+def _video_format_cases() -> list[dict[str, Any]]:
+    return [
+        {
+            "title": f"POST /v1/videos/generations — {fmt}",
+            "url": "/v1/videos/generations",
+            "payload": {
+                "prompt": "推进",
+                "output_config": {"width": 64, "height": 48, "fps": 10, "frames": 2, "format": fmt},
+            },
+            "expect": {
+                "headers": {"X-Video-Duration-Ms": "200"},
+                "json": {
+                    "data.0.url": ends_with(f".{fmt}"),
+                    "data.0.duration_ms": 200,
+                    "usage.input_tokens": lambda v: v > 0,
+                },
+            },
+            "media": {"content_type": media_type, "check": in_body(magic)},
+            "detail": f"{media_type} / 0.2s",
+        }
+        for fmt, (media_type, magic) in VIDEO_FORMATS.items()
+    ]
+
+
+def _error_code_cases() -> list[dict[str, Any]]:
+    openai_types = {
+        400: "invalid_request_error",
+        401: "invalid_request_error",
+        403: "invalid_request_error",
+        404: "invalid_request_error",
+        409: "invalid_request_error",
+        422: "invalid_request_error",
+        429: "rate_limit_error",
+        500: "server_error",
+        503: "service_unavailable_error",
+    }
+    anthropic_types = {
+        400: "invalid_request_error",
+        401: "authentication_error",
+        402: "billing_error",
+        403: "permission_error",
+        404: "not_found_error",
+        409: "conflict_error",
+        413: "request_too_large",
+        422: "invalid_request_error",
+        429: "rate_limit_error",
+        500: "api_error",
+        504: "timeout_error",
+        529: "overloaded_error",
+    }
+    cases = [
+        {
+            "title": f"mock_response OpenAI {status} → {err_type}",
+            "url": "/v1/chat/completions",
+            "payload": {"mock_response": {"status_code": status}},
+            "expect": {
+                "status": status,
+                "json": {
+                    "error.type": err_type,
+                    "error.message": lambda v: isinstance(v, str) and bool(v),
+                    "error.param": PRESENT,
+                    "error.code": PRESENT,
+                },
+            },
+        }
+        for status, err_type in openai_types.items()
+    ]
+    cases += [
+        {
+            "title": f"mock_response Anthropic {status} → {err_type}",
+            "url": "/v1/messages",
+            "payload": {"mock_response": {"status_code": status}},
+            "expect": {
+                "status": status,
+                "json": {
+                    "type": "error",
+                    "error.type": err_type,
+                    "error.message": lambda v: isinstance(v, str) and bool(v),
+                    "request_id": lambda v: isinstance(v, str) and bool(v),
+                },
+            },
+            "verify": lambda c, r, s: check(
+                r.json()["request_id"] == r.header("request-id"), "request_id 与响应头不一致"
+            ),
+        }
+        for status, err_type in anthropic_types.items()
+    ]
+    cases += [
+        {
+            "title": "mock_response OpenAI 401 错误码与认证头",
+            "url": "/v1/chat/completions",
+            "payload": {"mock_response": {"status_code": 401}},
+            "expect": {
+                "status": 401,
+                "headers": {"WWW-Authenticate": "Bearer"},
+                "json": {"error.code": "invalid_api_key"},
+            },
+        },
+        {
+            "title": "mock_response OpenAI error.code 覆盖",
+            "url": "/v1/chat/completions",
+            "payload": {"mock_response": {"status_code": 429, "error": {"code": "slow_down"}}},
+            "expect": {"status": 429, "json": {"error.code": "slow_down"}},
+        },
+        {
+            "title": "mock_response Anthropic 错误码覆盖",
+            "url": "/v1/messages",
+            "payload": {"mock_response": {"status_code": 429, "error": {"code": "enforced_spend_limit_reached"}}},
+            "expect": {"status": 429, "json": {"error.details.error_code": "enforced_spend_limit_reached"}},
+        },
+    ]
+    return cases
+
+
+CASES: list[dict[str, Any]] = [
+    # --- 基础与文档 ---
+    {
+        "title": "GET /health",
+        "url": "/health",
+        "expect": {"json": {"status": "ok", "service": "aimocker", "models": ["text", "image", "audio", "video"]}},
+        "detail": "models=text,image,audio,video",
+    },
+    {"title": "GET /openapi.json", "url": "/openapi.json", "run": check_openapi},
+    {"title": "GET /docs", "url": "/docs", "run": check_docs},
+    {"title": "GET /redoc", "url": "/redoc", "expect": {"status": 404}},
+    {
+        "title": "API Key 认证",
+        "url": "/health",
+        "run": check_auth,
+        "skip_if": lambda c, s: None if c.api_key else "未启用 API Key",
+    },
+    # --- 默认生成参数 ---
+    {
+        "title": "默认参数 — 文本 300 字",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "测试"}]},
+        "expect": {"json": {"choices.0.message.content": is_len(300)}},
+        "detail": "300 字",
+    },
+    {
+        "title": "默认参数 — 图片 512x512(png)",
+        "url": "/v1/images/generations",
+        "payload": {"prompt": "一只猫"},
+        "expect": {"json": {"data.0.url": ends_with(".png")}},
+        "media": {"content_type": "image/png", "size": (512, 512)},
+        "detail": "512x512 png",
+    },
+    {
+        "title": "默认参数 — 音频 3s(mp3)",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试"},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "media": {"content_type": "audio/mpeg", "min_len": 100},
+        "detail": "3s mp3",
+    },
+    {
+        "title": "默认参数 — 视频 3s(mp4)",
+        "url": "/v1/videos/generations",
+        "payload": {"prompt": "一只猫"},
+        "expect": {
+            "headers": {"X-Video-Duration-Ms": "3000"},
+            "json": {"data.0.duration_ms": 3000, "data.0.url": ends_with(".mp4")},
+        },
+        "media": {"content_type": "video/mp4", "check": in_body(b"ftyp")},
+        "detail": "3s mp4",
+    },
+    # --- output_config 请求级覆盖 ---
+    {
+        "title": "output_config — 文本 chars=12",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "测试"}], "output_config": {"chars": 12}},
+        "expect": {"json": {"choices.0.message.content": is_len(12)}},
+    },
+    {
+        "title": "output_config — sse_chunk_size=4",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "messages": [{"role": "user", "content": "测试"}],
+            "stream": True,
+            "output_config": {"chars": 12, "sse_chunk_size": 4},
+        },
+        "verify": lambda c, r, s: (
+            check(
+                sum(
+                    1
+                    for _, d in sse_events(r.text())
+                    if d != "[DONE]" and json.loads(d)["choices"][0]["delta"].get("content")
+                )
+                == 3,
+                "sse_chunk_size 未生效",
+            )
+            or "sse_chunk_size=4 → 3 个内容 chunk"
+        ),
+    },
+    {
+        "title": "output_config — 音频采样率/时长/格式",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试", "output_config": {"sample_rate": 16000, "seconds": 0.5, "format": "wav"}},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "500"}, "json": {"url": ends_with(".wav")}},
+        "media": {
+            "content_type": "audio/wav",
+            "check": lambda raw: check(
+                raw.startswith(b"RIFF") and int.from_bytes(raw[24:28], "little") == 16000, "WAV 头或采样率异常"
+            ),
+        },
+        "detail": "16000Hz",
+    },
+    {
+        "title": "output_config — 音频 bytes 模式",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试", "output_config": {"response_format": "bytes"}},
+        "expect": {"body_prefix": (b"ID3", b"\xff\xfb")},
+    },
+    {
+        "title": "output_config — 视频 webm / 1s",
+        "url": "/v1/videos/generations",
+        "payload": {
+            "prompt": "推进",
+            "output_config": {"width": 80, "height": 60, "fps": 10, "frames": 10, "format": "webm"},
+        },
+        "expect": {"json": {"data.0.duration_ms": 1000, "data.0.url": ends_with(".webm")}},
+    },
+    {
+        "title": "output_config — 视频 bytes 模式",
+        "url": "/v1/videos/generations",
+        "payload": {
+            "prompt": "推进",
+            "output_config": {"width": 64, "height": 48, "fps": 10, "frames": 2, "response_format": "bytes"},
+        },
+        "verify": lambda c, r, s: (
+            check(r.header("X-Video-Duration-Ms") == "200" and b"ftyp" in r.body[:64], "视频 bytes 模式异常")
+            or "200ms / ftyp"
+        ),
+    },
+    {
+        "title": "output_config — 非法 format 应 400",
+        "url": "/v1/images/generations",
+        "payload": {"prompt": "一只猫", "output_config": {"format": "xyz"}},
+        "expect": {"status": 400, "body_contains": "invalid output_config"},
+    },
+    {
+        "title": "output_config — 忽略其他模态字段",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "测试"}], "output_config": {"chars": 8, "format": "webp"}},
+        "expect": {"json": {"choices.0.message.content": is_len(8)}},
+    },
+    {"title": "start 与环境变量默认配置", "url": "/health", "run": check_start_configs},
+    # --- 文本接口 ---
+    {
+        "title": "POST /v1/chat/completions 同步",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "model": "mock-text",
+            "messages": [{"role": "user", "content": "测试"}],
+            "output_config": {"chars": 32},
+        },
+        "expect": {
+            "json": {
+                "object": "chat.completion",
+                "choices.0.message.content": is_len(32),
+                "usage.prompt_tokens": lambda v: v > 0,
+                "usage.completion_tokens": lambda v: v > 0,
+            }
+        },
+        "verify": lambda c, r, s: (
+            check(
+                (u := r.json()["usage"])["total_tokens"] == u["prompt_tokens"] + u["completion_tokens"],
+                "usage total 异常",
+            )
+            or f"prompt={u['prompt_tokens']} completion={u['completion_tokens']}"
+        ),
+    },
+    {
+        "title": "POST /v1/chat/completions 流式",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "model": "mock-text",
+            "messages": [{"role": "user", "content": "测试"}],
+            "stream": True,
+            "output_config": {"chars": 16},
+        },
+        "verify": check_chat_stream,
+    },
+    {
+        "title": "POST /v1/messages 同步",
+        "url": "/v1/messages",
+        "payload": {
+            "model": "mock-claude",
+            "messages": [{"role": "user", "content": "hello"}],
+            "output_config": {"chars": 32, "lang": "en"},
+        },
+        "expect": {
+            "json": {
+                "type": "message",
+                "content.0.text": lambda v: len(v) == 32 and v.isascii(),
+                "usage.input_tokens": lambda v: v > 0,
+                "usage.output_tokens": lambda v: v > 0,
+            }
+        },
+        "verify": lambda c, r, s: (u := r.json()["usage"]) and f"input={u['input_tokens']} output={u['output_tokens']}",
+    },
+    {
+        "title": "POST /v1/messages 流式",
+        "url": "/v1/messages",
+        "payload": {
+            "model": "mock-claude",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": True,
+            "output_config": {"chars": 16},
+        },
+        "verify": check_messages_stream,
+    },
+    # --- 图片接口 ---
+    {
+        "title": "POST /v1/images/generations b64_json",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "一只猫",
+            "n": 2,
+            "output_config": {"width": 64, "height": 48, "response_format": "b64_json"},
+        },
+        "expect": {"json": {"usage.input_tokens": lambda v: v > 0}},
+        "verify": lambda c, r, s: (
+            check((u := r.json()["usage"])["total_tokens"] == u["input_tokens"] + u["output_tokens"], "usage 异常")
+            or check_b64_images(2, (64, 48))(c, r, s) + f" usage={u}"
+        ),
+    },
+    {
+        "title": "POST /v1/images/generations 严格参数",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "猫",
+            "n": 5,
+            "output_config": {"width": 2049, "height": 1025, "response_format": "b64_json"},
+        },
+        "verify": check_b64_images(5, (2049, 1025)),
+    },
+    {
+        "title": "POST /v1/images/generations — 默认 png",
+        "url": "/v1/images/generations",
+        "payload": {"prompt": "一只猫"},
+        "expect": {"json": {"data.0.url": ends_with(".png")}},
+        "media": {"content_type": "image/png", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
+        "detail": "default=png",
+    },
+    *_image_format_cases(),
+    {
+        "title": "POST /v1/images/generations — size+n+gif",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "一只猫",
+            "size": "64x48",
+            "n": 2,
+            "output_config": {"format": "gif", "response_format": "url"},
+        },
+        "expect": {"json": {"data.1.url": ends_with(".gif")}},
+        "media": {
+            "content_type": "image/gif",
+            "check": lambda raw: check(
+                (int.from_bytes(raw[6:8], "little"), int.from_bytes(raw[8:10], "little")) == (64, 48), "GIF 尺寸异常"
+            ),
+        },
+        "detail": "2 × 64x48 gif",
+    },
+    # --- 媒体下载与路径穿越 ---
+    {
+        "title": "GET /media 不存在",
+        "url": "/media/not-exist.png",
+        "expect": {"status": 404, "json": {"error": "not found"}},
+    },
+    {"title": "GET /media 路径穿越应 404", "url": "/media/%2e%2e/aimocker.pid", "expect": {"status": 404}},
+    # --- 音频接口 ---
+    {
+        "title": "POST /v1/audio/speech — 默认 mp3",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试"},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "media": {"content_type": "audio/mpeg", "min_len": 100},
+        "detail": "default=mp3",
+    },
+    *_audio_format_cases(),
+    {
+        "title": "POST /v1/audio/speech — bytes 模式",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试", "output_config": {"response_format": "bytes"}},
+        "expect": {"body_prefix": (b"ID3", b"\xff\xfb")},
+    },
+    *[
+        {
+            "title": f"POST /v1/audio/speech — {seconds}s {fmt}",
+            "url": "/v1/audio/speech",
+            "payload": {"input": "测试", "output_config": {"seconds": seconds, "format": fmt}},
+            "expect": {"headers": {"X-Audio-Duration-Ms": str(int(seconds * 1000))}},
+            **(
+                {
+                    "media": {"content_type": "audio/pcm", "len_eq": int(seconds * 24000 * 2)},
+                    "detail": f"{seconds}s / {int(seconds * 24000 * 2)}B",
+                }
+                if fmt == "pcm"
+                else {}
+            ),
+        }
+        for seconds, fmt in ((0.3, "wav"), (0.05, "wav"), (61, "pcm"))
+    ],
+    # --- 视频接口 ---
+    {
+        "title": "POST /v1/videos/generations — 默认 mp4",
+        "url": "/v1/videos/generations",
+        "payload": {"prompt": "一只猫"},
+        "expect": {
+            "headers": {"X-Video-Duration-Ms": "3000"},
+            "json": {"data.0.duration_ms": 3000, "data.0.url": ends_with(".mp4")},
+        },
+        "media": {"content_type": "video/mp4", "check": in_body(b"ftyp")},
+        "detail": "default=mp4 / 3s",
+    },
+    *_video_format_cases(),
+    {
+        "title": "POST /v1/videos/generations — size/duration/format 覆盖",
+        "url": "/v1/videos/generations",
+        "payload": {"prompt": "推进", "size": "64x48", "duration": 0.2, "output_config": {"format": "mov"}},
+        "expect": {"json": {"data.0.url": ends_with(".mov"), "data.0.duration_ms": 200}},
+    },
+    # --- 非法请求 ---
+    {
+        "title": "非法 JSON — 400",
+        "url": "/v1/chat/completions",
+        "method": "POST",
+        "payload": b"{invalid",
+        "expect": {"status": 400, "json": {"detail": "invalid JSON body"}},
+    },
+    {
+        "title": "非法音频格式 — 400",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试", "output_config": {"format": "xyz"}},
+        "expect": {"status": 400, "body_contains": "invalid output_config"},
+    },
+    *[
+        {"title": f"非法字段 — {path} {payload}", "url": path, "payload": payload, "expect": {"status": 400}}
+        for path, payload in (
+            ("/v1/images/generations", {"prompt": "猫", "size": "bad"}),
+            ("/v1/images/generations", {"prompt": "猫", "n": 0}),
+            ("/v1/images/generations", {"prompt": "猫", "n": 11}),
+            ("/v1/videos/generations", {"prompt": "推进", "duration": -1}),
+            ("/v1/videos/generations", {"prompt": "推进", "size": "bad"}),
+        )
+    ],
+    {"title": "错误请求方法 — 405", "url": "/v1/chat/completions", "method": "GET", "expect": {"status": 405}},
+    # --- mock_response 模拟返回 ---
+    {
+        "title": "mock_response — 文本字符串内容与响应头",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "messages": [{"role": "user", "content": "hello"}],
+            "mock_response": {"content": '{"ok": true}', "headers": {"X-Request-Id": "demo"}},
+        },
+        "expect": {
+            "headers": {"X-Request-Id": "demo"},
+            "json": {
+                "object": "chat.completion",
+                "choices.0.message.content": '{"ok": true}',
+                "usage.completion_tokens": lambda v: v > 0,
+            },
+        },
+        "verify": lambda c, r, s: (
+            check(json.loads(r.json()["choices"][0]["message"]["content"]) == {"ok": True}, "JSON 字符串内容异常")
+            or check(
+                (u := r.json()["usage"])["total_tokens"] == u["prompt_tokens"] + u["completion_tokens"], "usage 异常"
+            )
+            or "字符串内容 / 响应头 / usage"
+        ),
+    },
+    {
+        "title": "mock_response — 对象内容自动序列化",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "messages": [{"role": "user", "content": "hello"}],
+            "mock_response": {"content": {"ok": True, "items": [1, 2]}},
+        },
+        "expect": {"json": {"choices.0.message.content": '{"ok": true, "items": [1, 2]}'}},
+    },
+    {
+        "title": "mock_response — 空内容",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "hello"}], "mock_response": {"content": ""}},
+        "expect": {"json": {"choices.0.message.content": "", "usage.completion_tokens": 0}},
+    },
+    {
+        "title": "mock_response — OpenAI 错误体",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "mock_response": {
+                "status_code": 429,
+                "error": {"message": "slow down", "type": "rate_limit_error", "code": "rate_limit_exceeded"},
+            }
+        },
+        "expect": {
+            "status": 429,
+            "json": {
+                "error": {
+                    "message": "slow down",
+                    "type": "rate_limit_error",
+                    "param": None,
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        },
+    },
+    {
+        "title": "mock_response — Anthropic 文本",
+        "url": "/v1/messages",
+        "payload": {"messages": [{"role": "user", "content": "hello"}], "mock_response": {"content": '{"a": 1}'}},
+        "expect": {"json": {"type": "message", "content.0.text": '{"a": 1}'}},
+    },
+    {
+        "title": "mock_response — Anthropic 错误体",
+        "url": "/v1/messages",
+        "payload": {"mock_response": {"error": {"message": "bad", "type": "invalid_request_error"}}},
+        "expect": {
+            "status": 400,
+            "json": {
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "bad"},
+                "request_id": lambda v: bool(v),
+            },
+        },
+        "verify": lambda c, r, s: check(r.json()["request_id"] == r.header("request-id"), "request_id 与响应头不一致"),
+    },
+    {
+        "title": "mock_response — SSE 分片",
+        "url": "/v1/chat/completions",
+        "payload": {"stream": True, "output_config": {"sse_chunk_size": 4}, "mock_response": {"content": "abcdefghij"}},
+        "verify": lambda c, r, s: (
+            check(
+                (chunks := [json.loads(d) for _, d in sse_events(r.text()) if d != "[DONE]"])
+                and "".join(ch["choices"][0]["delta"].get("content", "") for ch in chunks) == "abcdefghij",
+                "模拟 SSE 内容异常",
+            )
+            or check(chunks[-1]["choices"][0]["finish_reason"] == "stop", "缺少 finish_reason=stop")
+            or "10 字符 / sse_chunk_size=4"
+        ),
+    },
+    {
+        "title": "mock_response — 图片 url",
+        "url": "/v1/images/generations",
+        "payload": {"prompt": "猫", "mock_response": {"content": "https://example.com/a.png"}},
+        "expect": {"json": {"data.0.url": "https://example.com/a.png"}},
+    },
+    {
+        "title": "mock_response — 图片 data URI 落盘",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "猫",
+            "mock_response": {
+                "content": "data:image/png;base64,"
+                + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode("ascii")
+            },
+        },
+        "media": {"content_type": "image/png", "magic": b"\x89PNG"},
+    },
+    {
+        "title": "mock_response — 音频 url",
+        "url": "/v1/audio/speech",
+        "payload": {"input": "测试", "mock_response": {"content": "https://example.com/a.mp3"}},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": "https://example.com/a.mp3"}},
+    },
+    {
+        "title": "mock_response — 视频 url 与自定义状态码",
+        "url": "/v1/videos/generations",
+        "payload": {"prompt": "推进", "mock_response": {"content": "https://example.com/a.mp4", "status_code": 201}},
+        "expect": {"status": 201, "json": {"data.0.url": "https://example.com/a.mp4"}},
+    },
+    {
+        "title": "mock_response — 音频模拟错误",
+        "url": "/v1/audio/speech",
+        "payload": {"mock_response": {"status_code": 503, "error": {"message": "busy"}}},
+        "expect": {"status": 503, "json": {"error.message": "busy"}},
+    },
+    {
+        "title": "mock_response — 非法状态码应 400",
+        "url": "/v1/chat/completions",
+        "payload": {"mock_response": {"status_code": 99}},
+        "expect": {"status": 400, "body_contains": "invalid mock_response.status_code"},
+    },
+    *_error_code_cases(),
+    # --- mock_sleep 模拟耗时 ---
+    {
+        "title": "mock_sleep — 0.25s 与响应头",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_sleep": 0.25},
+        "expect": {"headers": {"X-Mock-Sleep-Ms": "250"}},
+        "min_elapsed": 0.22,
+        "detail": "0.25s",
+    },
+    {
+        "title": "mock_sleep — 与 mock_response 同用",
+        "url": "/v1/chat/completions",
+        "payload": {
+            "messages": [{"role": "user", "content": "hi"}],
+            "mock_sleep": 0.1,
+            "mock_response": {"content": "slow-ok"},
+        },
+        "expect": {"json": {"choices.0.message.content": "slow-ok"}},
+    },
+    {
+        "title": "mock_sleep — 非法值应 400",
+        "url": "/v1/chat/completions",
+        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_sleep": -1},
+        "expect": {"status": 400},
+    },
+    # --- 请求 ID ---
+    {
+        "title": "请求 ID — 自定义 X-Request-Id",
+        "url": "/health",
+        "headers": {"X-Request-Id": "smoke-req"},
+        "expect": {"headers": {"X-Request-Id": "smoke-req"}},
+    },
+    {"title": "请求 ID — 自动生成", "url": "/health", "expect": {"headers": {"X-Request-Id": lambda v: bool(v)}}},
+]
+
+
+@pytest.fixture(scope="session")
+def api_state() -> dict[str, Any]:
+    """用例共享状态（如 /openapi.json 是否可用）。"""
+    return {}
+
+
+@pytest.fixture(scope="session")
+def api_client() -> Iterator[Client]:
+    """默认形态服务：复用 AIMOCKER_TEST_URL 指向的实例，否则临时启动。"""
+    base_url = os.getenv("AIMOCKER_TEST_URL", "http://127.0.0.1:8900").rstrip("/")
+    api_key = os.getenv("AIMOCKER_API_KEY", "")
+    if wait_health(f"{base_url}/health", timeout=0.8):
+        yield Client(base_url, api_key)
+        return
+    url, proc = start_temp_server()
+    try:
+        yield Client(url)
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture
+def api_key_client() -> Iterator[Client]:
+    """带 --api-key 的服务，用于认证用例。"""
+    url, proc = start_temp_server("--api-key", "sk-test")
+    try:
+        yield Client(url, "sk-test")
+    finally:
+        stop_proc(proc)
+
+
+@pytest.fixture
+def no_docs_client() -> Iterator[Client]:
+    """带 --disable-docs 的服务，用于文档关闭用例。"""
+    url, proc = start_temp_server("--disable-docs")
+    try:
+        yield Client(url)
+    finally:
+        stop_proc(proc)
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["title"] for case in CASES])
+def test_api_case(case: dict[str, Any], api_client: Client, api_state: dict[str, Any]) -> None:
+    """默认服务形态下的全接口用例。"""
+    run_case(api_client, api_state, case)
+
+
+def test_api_key_auth(api_key_client: Client, api_state: dict[str, Any]) -> None:
+    """带 API Key 服务下验证 401 双风格错误体 / Bearer / x-api-key。"""
+    check_auth(api_key_client, api_state)
+
+
+def test_no_docs(no_docs_client: Client) -> None:
+    """--disable-docs 服务下 /openapi.json 与 /docs 均应 404。"""
+    for path in ("/openapi.json", "/docs"):
+        r = no_docs_client.get(path)
+        check(r.status == 404, f"{path} 应 404，实际 {r.status}")

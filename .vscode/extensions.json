@@ -1,0 +1,19 @@
+{
+  "recommendations": [
+    // ==================== Python Development (Required) ====================
+    "ms-python.python",
+    "ms-python.debugpy",
+    "detachhead.basedpyright",
+    "charliermarsh.ruff",
+
+    // ==================== Frontend Development (Optional) ====================
+    "esbenp.prettier-vscode",
+    "vue.volar",
+
+    // ==================== Productivity Tools (Optional) ====================
+    "k--kato.intellij-idea-keybindings",
+    "mhutchie.git-graph",
+    "cweijan.vscode-database-client2",
+    "cweijan.dbclient-jdbc"
+  ]
+}

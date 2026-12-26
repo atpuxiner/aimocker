@@ -1,0 +1,881 @@
+"""
+@author axiner
+@version v0.1.0
+@created 2026/12/26 12:26
+@abstract cli
+@description
+@history
+"""
+
+import copy
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import sysconfig
+import time
+import unicodedata
+import urllib.request
+from collections.abc import Sequence
+from contextlib import contextmanager, suppress
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import click
+from pydantic import BaseModel, ValidationError
+from uvicorn import run as uvicorn_run
+from uvicorn.main import main as uvicorn_main
+
+from aimocker import __version__
+from aimocker.config import (
+    AudioConfig,
+    DEFAULT_DATA_DIR,
+    ImageConfig,
+    Settings,
+    TextConfig,
+    VideoConfig,
+    daemon_log_file,
+    data_dir,
+    pid_file,
+    settings,
+)
+from aimocker.logging import init_logger
+
+# 仅排除与 aimocker 自有参数冲突的项
+_UVICORN_EXCLUDED = {"app", "host", "port", "factory", "version"}
+
+_CONFIG_MODELS: dict[str, type[BaseModel]] = {
+    "text_config": TextConfig,
+    "image_config": ImageConfig,
+    "audio_config": AudioConfig,
+    "video_config": VideoConfig,
+}
+
+_ENDPOINTS_HELP = (
+    "\b\n"
+    "接口一览（全部启用）：\n"
+    "  文本  POST /v1/chat/completions    OpenAI 风格，支持 stream\n"
+    "  文本  POST /v1/messages            Anthropic 风格，支持 stream\n"
+    "  图片  POST /v1/images/generations  返回 url/b64_json（png / jpg / jpeg / bmp / tiff / tif / webp / gif）\n"
+    "  音频  POST /v1/audio/speech        返回 url（mp3 / opus / aac / flac / wav / pcm）\n"
+    "  视频  POST /v1/videos/generations  返回 url（mp4 / webm / mov）\n"
+    "  通用  GET /media/{name}、GET /health、GET /docs（--disable-docs 可关闭）\n"
+    "\n"
+    "\b\n"
+    "output_config（请求体平铺，按当前接口覆盖默认值）：\n"
+    "  文本  chars=300, lang=zh/en, sse_chunk_size=6\n"
+    "  图片  width=512, height=512, format=png, response_format=url/b64_json\n"
+    "  音频  sample_rate=24000, seconds=3.0, format=mp3, response_format=url/bytes\n"
+    "  视频  width=320, height=240, fps=12, frames=36, format=mp4, response_format=url/bytes\n"
+    "  标准字段  n（图片张数 1-10）、size=WxH（图片/视频）、duration（视频秒数）、voice（音频音色）\n"
+    '  示例  {"prompt": "一只猫", "output_config": {"format": "jpg"}}\n'
+    "  默认参数  start --text-config / --image-config / --audio-config / --video-config（JSON 字符串，或 AIMOCKER_*_CONFIG 环境变量）\n"
+    "\n"
+    "\b\n"
+    "mock_response（模拟返回，仍符合真实 API 协议）：\n"
+    "  content=模拟内容（字符串/JSON对象/data:<mime>;base64,...），status_code=200\n"
+    "  error={message,type,code,param,request_id}（按状态码匹配官方默认类型/错误码，包成 OpenAI/Anthropic 错误体），headers 可选\n"
+    '  示例  {"messages": [...], "mock_response": {"content": "{\\"ok\\": true}"}}\n'
+    "\n"
+    "\b\n"
+    "mock_sleep（模拟耗时，扩展字段）：\n"
+    "  请求体平铺 mock_sleep=秒数（0-300，数字），对所有 POST 接口生效（含认证失败与模拟错误）\n"
+    "  响应头 X-Mock-Sleep-Ms 返回设定毫秒数；非法值返回 400；可与 mock_response 同用\n"
+    '  示例  {"messages": [...], "mock_sleep": 0.5}\n'
+    "\n"
+    "\b\n"
+    "多实例（不同端口可同时运行）：\n"
+    "  aimocker start -d --port 8901    # 与 8902 并存，各端口独立 PID、日志与媒体\n"
+    "  aimocker status --port 8901 / stop --port 8901 / restart --port 8901\n"
+    "  不指定 --port 时，start 监听默认 8900，status / stop / restart 也只操作 8900 的后台实例（AIMOCKER_PORT 可改默认端口）\n"
+    "  PID 文件：<默认数据目录>/<port>/aimocker.pid（固定位置，与 --data-dir 无关，管理命令据此定位实例）\n"
+    "  日志文件：<data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
+    "  数据目录：<data_dir>（默认即 <默认数据目录>；日志与媒体在 <data_dir>/<port>/）"
+)
+
+
+def _align_status(label: str, value: str, width: int = 10) -> str:
+    """按终端显示宽度对齐状态标签（中文占 2 列）。"""
+    used = sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in label)
+    return f"  {label}{' ' * max(1, width - used)}  {value}"
+
+
+def _format_time(raw: str) -> str:
+    with suppress(ValueError):
+        return datetime.fromisoformat(raw).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return raw
+
+
+def _echo(message: str, *, err: bool = False) -> None:
+    click.echo(f"aimocker {message}", err=err)
+
+
+def _error(message: str, *, log_file: Path | None = None) -> None:
+    _echo(f"失败：{message}", err=True)
+    if log_file is not None:
+        click.echo(_align_status("日志文件", str(log_file)), err=True)
+
+
+def _not_running(pid_path: Path) -> None:
+    _echo("未运行")
+    click.echo(_align_status("PID 文件", str(pid_path)))
+
+
+def _already_running(pid: int, hint: str) -> None:
+    _echo(f"已在运行 (PID {pid})")
+    click.echo(_align_status("提示", hint))
+
+
+_WAIT_OPTION = click.Option(
+    ["--wait"],
+    type=float,
+    default=10.0,
+    show_default=True,
+    help="等待服务就绪的秒数，0 表示不等待",
+)
+_PORT_OPTION = click.Option(
+    ["--port"],
+    type=int,
+    default=None,
+    help=f"按端口定位后台实例（默认 {settings.port}）",
+)
+_TIMEOUT_OPTION = click.Option(
+    ["--timeout"],
+    type=float,
+    default=5.0,
+    show_default=True,
+    help="等待进程退出的秒数",
+)
+
+_START_OPTIONS = [
+    click.Option(["-d", "--daemon"], is_flag=True, help="后台运行（写 PID 文件与日志）"),
+    click.Option(["-f", "--foreground"], is_flag=True, hidden=True, help="前台运行（默认，供后台子进程使用）"),
+    _WAIT_OPTION,
+    click.Option(["--force"], is_flag=True, help="若已有实例在运行，先停止再启动"),
+]
+_RESTART_OPTIONS = [_WAIT_OPTION, _TIMEOUT_OPTION]
+_DAEMON_OPTIONS = [*_START_OPTIONS, _TIMEOUT_OPTION]
+
+_DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024
+_DAEMON_LOG_BACKUPS = 5
+_DAEMON_LOG_ENV = "AIMOCKER_DAEMON_LOG"
+
+# 原始命令行参数，供后台子进程透传
+_CURRENT_ARGS: list[str] = []
+
+
+class _RotatingFileStream:
+    """后台进程 stdout/stderr 输出流，按大小轮转（10MB × 5 份）。"""
+
+    def __init__(self, path: Path, max_bytes: int, backup_count: int) -> None:
+        self._path = path
+        self._max_bytes = max_bytes
+        self._backup_count = backup_count
+        self._fp = None
+        self._open()
+
+    def _open(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp = self._path.open("a", encoding="utf-8")
+
+    def _rotate(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+        for i in range(self._backup_count - 1, 0, -1):
+            src = self._path.with_name(f"{self._path.name}.{i}")
+            dst = self._path.with_name(f"{self._path.name}.{i + 1}")
+            with suppress(OSError):
+                dst.unlink(missing_ok=True)
+                src.rename(dst)
+        with suppress(OSError):
+            self._path.rename(self._path.with_name(f"{self._path.name}.1"))
+        self._open()
+
+    def write(self, text: str) -> int:
+        if self._fp is None:
+            self._open()
+        raw = text.encode("utf-8")
+        if self._path.exists() and self._path.stat().st_size + len(raw) > self._max_bytes:
+            self._rotate()
+        assert self._fp is not None
+        self._fp.write(text)
+        self._fp.flush()
+        return len(text)
+
+    def flush(self) -> None:
+        if self._fp is not None:
+            self._fp.flush()
+
+    def fileno(self) -> int:
+        assert self._fp is not None
+        return self._fp.fileno()
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+    @property
+    def closed(self) -> bool:
+        return self._fp is None
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+
+
+def _uvicorn_params() -> list[click.Parameter]:
+    """复制 uvicorn 参数并在 help 中展示。"""
+    return [copy.copy(param) for param in uvicorn_main.params if param.name not in _UVICORN_EXCLUDED]
+
+
+def _apply_configs(cfg: Settings, kwargs: dict[str, Any]) -> None:
+    """解析并应用各模态默认输出参数（JSON 字符串）。"""
+    for name, model in _CONFIG_MODELS.items():
+        raw = kwargs.pop(name, None)
+        if raw is None:
+            continue
+        try:
+            parsed = model.model_validate(json.loads(raw))
+        except (TypeError, ValueError, ValidationError) as exc:
+            raise click.BadParameter(f"invalid {name}: {exc}", param_hint=f"--{name.replace('_', '-')}") from exc
+        setattr(cfg, name, parsed)
+        os.environ[f"AIMOCKER_{name.upper()}"] = parsed.model_dump_json()
+
+
+def _apply_data_dir(data_dir: str | None) -> None:
+    """start/restart 指定 --data-dir 时覆盖 settings.data_dir。"""
+    if data_dir:
+        settings.data_dir = data_dir
+
+
+def _run_server(**kwargs: Any) -> None:
+    """启动前台服务；命令行显式传参优先覆盖 settings。"""
+    api_key: str | None = kwargs.pop("api_key")
+    disable_docs: bool = kwargs.pop("disable_docs")
+    host: str | None = kwargs.pop("host")
+    port: int | None = kwargs.pop("port")
+    log_level: str | None = kwargs.pop("log_level")
+    _apply_configs(settings, kwargs)
+
+    if host is not None:
+        settings.host = host
+    if port is not None:
+        settings.port = port
+    if api_key is not None:
+        settings.api_key = api_key
+    if disable_docs:
+        settings.disable_docs = True
+    if log_level is not None:
+        settings.log_level = log_level.upper()
+
+    # 同步最终配置，保证 --workers 子进程一致
+    os.environ["AIMOCKER_HOST"] = settings.host
+    os.environ["AIMOCKER_PORT"] = str(settings.port)
+    os.environ["AIMOCKER_API_KEY"] = settings.api_key
+    os.environ["AIMOCKER_DISABLE_DOCS"] = "1" if settings.disable_docs else "0"
+    os.environ["AIMOCKER_LOG_LEVEL"] = settings.log_level.upper()
+    os.environ["AIMOCKER_DATA_DIR"] = str(data_dir())
+
+    # 后台进程将 stdout/stderr 接入按大小轮转的日志文件
+    daemon_log = os.environ.get(_DAEMON_LOG_ENV)
+    if daemon_log:
+        stream = _RotatingFileStream(Path(daemon_log), _DAEMON_LOG_MAX_BYTES, _DAEMON_LOG_BACKUPS)
+        sys.stdout = stream
+        sys.stderr = stream
+
+    # --data-dir 可能改变日志目录，按当前目录重新初始化
+    init_logger(level=settings.log_level.upper())
+    # 避免 uvicorn 重复输出访问日志
+    if kwargs.get("access_log") and "--access-log" not in _CURRENT_ARGS:
+        kwargs["access_log"] = False
+
+    # None 表示恢复 uvicorn.run 的默认日志配置
+    if kwargs.get("log_config") is None:
+        kwargs.pop("log_config", None)
+
+    kwargs["host"] = settings.host
+    kwargs["port"] = settings.port
+    kwargs["log_level"] = settings.log_level.lower()
+    uvicorn_run("aimocker.app:create_app", factory=True, **kwargs)
+
+
+_SERVER_PARAMS = [
+    click.Option(["--host"], default=None, help=f"监听地址（默认 {settings.host}）"),
+    click.Option(["--port"], type=int, default=None, help=f"监听端口（默认 {settings.port}）"),
+    click.Option(
+        ["--api-key"],
+        default=None,
+        help="API Key；指定后 /v1/* 必须提供匹配的 Bearer / x-api-key，不指定则无需认证",
+    ),
+    click.Option(
+        ["--data-dir"],
+        type=click.Path(file_okay=False),
+        default=None,
+        help="数据根目录，存放日志与媒体（PID 文件固定在默认数据目录）",
+    ),
+    click.Option(
+        ["--disable-docs"],
+        is_flag=True,
+        help="关闭 /docs 与 /openapi.json（默认开启）",
+    ),
+    click.Option(
+        ["--text-config"],
+        default=None,
+        help="文本默认输出参数（JSON 字符串，如 '{\"chars\": 100}'）",
+    ),
+    click.Option(
+        ["--image-config"],
+        default=None,
+        help='图片默认输出参数（JSON 字符串，如 \'{"format": "webp"}\'）',
+    ),
+    click.Option(
+        ["--audio-config"],
+        default=None,
+        help="音频默认输出参数（JSON 字符串，如 '{\"seconds\": 5}'）",
+    ),
+    click.Option(
+        ["--video-config"],
+        default=None,
+        help="视频默认输出参数（JSON 字符串，如 '{\"fps\": 24}'）",
+    ),
+    *_uvicorn_params(),
+]
+
+
+@click.group(
+    name="aimocker",
+    no_args_is_help=True,
+    help="AI Mock Server — 模拟文本 / 图片 / 音频 / 视频 AI 接口的 Mock 服务。\n\n"
+    "其余 uvicorn 参数在 start / restart 子命令中透传，执行 aimocker start --help 查看。",
+    epilog=_ENDPOINTS_HELP,
+)
+@click.version_option(__version__, prog_name="aimocker")
+def cli() -> None:
+    """aimocker 命令行入口。"""
+
+
+def _has_arg(name: str) -> bool:
+    """判断原始命令行是否显式传入了某个选项。"""
+    return any(arg == name or arg.startswith(name + "=") for arg in _CURRENT_ARGS)
+
+
+def _read_pid_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or type(data.get("pid")) is not int or data["pid"] <= 0:
+        return None
+    cmdline = data.get("cmdline")
+    if cmdline is not None and not (isinstance(cmdline, list) and all(isinstance(item, str) for item in cmdline)):
+        return None
+    return data
+
+
+def _clear_pid_file(fd: int) -> None:
+    """清空 PID 文件（保留 inode 与文件锁），表示无存活实例。"""
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+
+
+def _write_pid_file(fd: int, data: dict[str, Any]) -> None:
+    """写入已加锁的 PID 文件，保持 inode 不变。"""
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    _clear_pid_file(fd)
+    os.write(fd, payload)
+    os.fsync(fd)
+
+
+@contextmanager
+def _pid_lock(path: Path, timeout: float = 5.0):
+    """直接加在端口 PID 文件上的进程间锁，串行化该端口的 start/stop/restart。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import msvcrt
+
+        # 锁在超出 JSON 内容的偏移处，避免 Windows 锁字节阻塞读取 PID
+        lock_offset = 4096
+        fd = os.open(path, os.O_RDWR | os.O_CREAT)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                os.lseek(fd, lock_offset, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            try:
+                yield fd
+            finally:
+                os.lseek(fd, lock_offset, os.SEEK_SET)
+                with suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+    else:
+        import fcntl
+
+        with open(path, "a+") as fp:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+            try:
+                yield fp.fileno()
+            finally:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def _pid_alive(pid: int) -> bool:
+    """跨平台检查进程存活，并排除 Linux/macOS 僵尸进程。"""
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_uint()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        except (OSError, IndexError):
+            pass
+    elif sys.platform == "darwin":
+        with suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "stat="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            ).stdout.strip()
+            if out.startswith("Z"):
+                return False
+    return True
+
+
+def _cmdline(pid: int) -> str | None:
+    """读取进程命令行，防止 PID 复用误杀。"""
+    if sys.platform == "win32":
+        ps = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+                check=False,
+            )
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    if sys.platform == "linux":
+        with suppress(OSError):
+            return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        return None
+    with suppress(OSError, subprocess.SubprocessError):
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5, check=False
+        )
+        return result.stdout.strip() or None
+    return None
+
+
+def _load_running(path: Path) -> dict[str, Any] | None:
+    """只读检查 PID 文件是否对应存活的 aimocker 进程。"""
+    data = _read_pid_file(path)
+    if data is None:
+        return None
+    if not _pid_alive(data["pid"]):
+        return None
+    cmdline = _cmdline(data["pid"])
+    if cmdline is not None and "aimocker" not in cmdline.lower():
+        return None
+    return data
+
+
+def _strip_daemon_args(args: Sequence[str]) -> list[str]:
+    """剔除后台管理选项。"""
+    opts = {opt for param in _DAEMON_OPTIONS for opt in param.opts}
+    flags = {opt for param in _DAEMON_OPTIONS if param.is_flag or param.count for opt in param.opts}
+    out: list[str] = []
+    skip_next = False
+    for i, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            out.extend(args[i:])
+            break
+        opt, sep, _ = arg.partition("=")
+        if opt in opts:
+            if not sep and opt not in flags:
+                skip_next = True
+            continue
+        out.append(arg)
+    return out
+
+
+def _forwarded_server_args(args: Sequence[str]) -> list[str]:
+    """提取子命令后的启动参数。"""
+    rest = list(args[1:]) if args and args[0] in ("start", "restart") else list(args)
+    return _strip_daemon_args(rest)
+
+
+def _resolve_host_port(argv: Sequence[str]) -> tuple[str, int]:
+    """解析子进程实际监听地址与端口。"""
+    host = settings.host
+    port = settings.port
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        opt, sep, value = arg.partition("=")
+        if opt in ("--host", "--port"):
+            if not sep and i + 1 < len(argv):
+                value = argv[i + 1]
+                i += 1
+            if opt == "--host":
+                host = value
+            else:
+                with suppress(ValueError):
+                    port = int(value)
+        i += 1
+    return host, port
+
+
+def _log_tail(log_file: Path, size: int = 4096, offset: int = 0) -> str:
+    try:
+        with log_file.open("rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            end = fp.tell()
+            fp.seek(max(0 if end <= offset else offset, end - size))
+            return fp.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _wait_ready(pid: int, host: str, port: int, timeout: float, log_file: Path, log_offset: int = 0) -> bool:
+    target = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host.strip("[]")
+    netloc = f"[{target}]" if ":" in target else target
+    url = f"http://{netloc}:{port}/health"
+    deadline = time.monotonic() + timeout
+
+    def has_bind_error() -> bool:
+        return "error while attempting to bind" in _log_tail(log_file, offset=log_offset)
+
+    while time.monotonic() < deadline:
+        if has_bind_error():
+            _error(f"端口 {port} 已被占用", log_file=log_file)
+            return False
+        if not _pid_alive(pid):
+            _error("进程已退出", log_file=log_file)
+            return False
+        with suppress(OSError), urllib.request.urlopen(url, timeout=0.5) as resp:
+            if '"aimocker"' in resp.read().decode("utf-8", "replace") and _pid_alive(pid):
+                # 旧进程可能仍占用端口，稍等并复核子进程存活与绑定错误
+                time.sleep(0.5)
+                if _pid_alive(pid) and not has_bind_error():
+                    click.echo(_align_status("服务就绪", url))
+                    return True
+        time.sleep(0.2)
+    _error(f"等待就绪超时（{timeout:g}s）", log_file=log_file)
+    return False
+
+
+def _strip_data_dir_args(args: Sequence[str]) -> list[str]:
+    """剔除已有的 --data-dir 参数。"""
+    out: list[str] = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        opt, sep, _ = arg.partition("=")
+        if opt == "--data-dir":
+            if not sep:
+                skip = True
+            continue
+        out.append(arg)
+    return out
+
+
+def _canonical_child_argv(argv: Sequence[str], data_dir: Path) -> list[str]:
+    """统一后台子进程启动命令，并显式带上 --data-dir。"""
+    rest = list(argv)
+    if rest and rest[0] == sys.executable:
+        rest = rest[1:]
+    while rest and rest[0] in ("-m", "aimocker", "start", "--foreground"):
+        rest.pop(0)
+    rest = _strip_data_dir_args(rest)
+    return [sys.executable, "-m", "aimocker", "start", "--foreground", "--data-dir", str(data_dir), *rest]
+
+
+def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_fd: int, wait: float) -> None:
+    child_argv = _canonical_child_argv(child_argv, data_dir())
+    log_file = daemon_log_file(port)
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_offset = log_file.stat().st_size if log_file.exists() else 0
+    env = os.environ.copy()
+    env[_DAEMON_LOG_ENV] = str(log_file)
+    pkg_root = Path(__file__).resolve().parent.parent
+    site_packages = Path(sysconfig.get_paths()["purelib"]).resolve()
+    # 避免旧版 site-packages 抢占标准库
+    paths = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    paths = [
+        p for p in paths if (resolved := Path(p).resolve()) != site_packages and site_packages not in resolved.parents
+    ]
+    if pkg_root != site_packages and site_packages not in pkg_root.parents:
+        paths.insert(0, str(pkg_root))
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT,
+        "cwd": os.getcwd(),
+        "env": env,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(child_argv, **popen_kwargs)
+
+    host, actual_port = _resolve_host_port(child_argv)
+    _write_pid_file(
+        lock_fd,
+        {
+            "pid": proc.pid,
+            "cmdline": list(child_argv),
+            "host": host,
+            "port": actual_port,
+            "data_dir": str(data_dir()),
+            "log_file": str(log_file),
+            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        },
+    )
+    _echo(f"已在后台启动 (PID {proc.pid})")
+    click.echo(_align_status("PID 文件", str(pid_file)))
+    click.echo(_align_status("日志文件", str(log_file)))
+    click.echo(_align_status("数据目录", str(data_dir())))
+    if wait > 0:
+        try:
+            ready = _wait_ready(proc.pid, host, actual_port, wait, log_file, log_offset)
+        except BaseException:
+            _cleanup_failed_daemon(proc.pid, lock_fd)
+            raise
+        if not ready:
+            _cleanup_failed_daemon(proc.pid, lock_fd)
+            return
+
+
+def _cleanup_failed_daemon(pid: int, fd: int) -> None:
+    """启动失败时清空 PID 文件并停止子进程，避免遗留。"""
+    _clear_pid_file(fd)
+    if _pid_alive(pid):
+        _stop_pid(pid, timeout=2.0)
+
+
+def _terminate(pid: int, *, force: bool) -> None:
+    if sys.platform == "win32":
+        # 脱离控制台的进程需 /F 强制结束进程树
+        args = ["taskkill", "/PID", str(pid), "/T", "/F"]
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                args, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10, check=False
+            )
+    else:
+        with suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+
+
+def _stop_pid(pid: int, timeout: float) -> bool:
+    _terminate(pid, force=False)
+    deadline = time.monotonic() + max(timeout, 0)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    if _pid_alive(pid):
+        _terminate(pid, force=True)
+        time.sleep(0.2)
+    return not _pid_alive(pid)
+
+
+def _start(**kwargs: Any) -> None:
+    """前台启动服务；-d / --daemon 时后台运行。"""
+    foreground = kwargs.pop("foreground")
+    daemon = kwargs.pop("daemon")
+    _apply_data_dir(kwargs.pop("data_dir", None))
+    wait = kwargs.pop("wait")
+    force = kwargs.pop("force")
+
+    if not daemon or foreground:
+        _run_server(**kwargs)
+        return
+
+    if kwargs.get("port") is not None:
+        settings.port = kwargs["port"]
+    port = settings.port
+    pid_path = pid_file(port)
+    with _pid_lock(pid_path) as fd:
+        active = _load_running(pid_path)
+        if active:
+            if not force:
+                _already_running(active["pid"], "可用 --force 重启或执行 aimocker stop")
+                return
+            if not _stop_pid(active["pid"], _TIMEOUT_OPTION.default):
+                _error(f"无法停止旧进程 (PID {active['pid']})")
+                return
+            _clear_pid_file(fd)
+            time.sleep(0.3)  # 等待端口释放
+
+        child_argv = [sys.executable, "-m", "aimocker", "start", "--foreground", *_forwarded_server_args(_CURRENT_ARGS)]
+        _spawn_daemon(
+            child_argv,
+            pid_file=pid_path,
+            port=port,
+            lock_fd=fd,
+            wait=wait,
+        )
+
+
+def _stop(timeout: float, port: int | None) -> None:
+    """停止后台服务。"""
+    target_port = port or settings.port
+    pid_path = pid_file(target_port)
+    with _pid_lock(pid_path) as fd:
+        data = _load_running(pid_path)
+        if data is None:
+            _not_running(pid_path)
+            return
+        pid = data["pid"]
+        if not _stop_pid(pid, timeout):
+            _error(f"进程 {pid} 未在 {timeout:g}s 内退出")
+            click.echo(_align_status("PID 文件", f"{pid_path}（保留，请手动检查）"), err=True)
+            return
+        _clear_pid_file(fd)
+        _echo(f"已停止 (PID {pid})")
+
+
+def _restart(**kwargs: Any) -> None:
+    """重启后台服务；不传启动参数时沿用上次的配置。"""
+    explicit_dir = kwargs.pop("data_dir", None)
+    _apply_data_dir(explicit_dir)
+    port = kwargs.get("port") if _has_arg("--port") else None
+    target_port = port or settings.port
+    wait = kwargs.pop("wait")
+    timeout = kwargs.pop("timeout")
+    pid_path = pid_file(target_port)
+
+    with _pid_lock(pid_path) as fd:
+        active = _load_running(pid_path)
+        saved = active.get("cmdline") if active else None
+        if active and not _stop_pid(active["pid"], timeout):
+            _error(f"无法停止旧进程 (PID {active['pid']})，已取消重启")
+            return
+        if active:
+            _clear_pid_file(fd)
+            if explicit_dir is None:
+                _apply_data_dir(active.get("data_dir"))
+            time.sleep(0.3)  # 等待端口释放
+
+        forwarded = _forwarded_server_args(_CURRENT_ARGS)
+        child_argv = (
+            [sys.executable, "-m", "aimocker", "start", "--foreground", *forwarded]
+            if forwarded
+            else (saved or [sys.executable, "-m", "aimocker", "start", "--foreground", "--port", str(target_port)])
+        )
+        _spawn_daemon(
+            child_argv,
+            pid_file=pid_path,
+            port=target_port,
+            lock_fd=fd,
+            wait=wait,
+        )
+
+
+def _status(port: int | None) -> None:
+    """查看后台服务状态。"""
+    target_port = port or settings.port
+    pid_path = pid_file(target_port)
+    with _pid_lock(pid_path):
+        data = _load_running(pid_path)
+    if data is None:
+        _not_running(pid_path)
+        return
+    saved_dir = str(data.get("data_dir") or DEFAULT_DATA_DIR)
+    saved_log = data.get("log_file") or str(
+        Path(saved_dir) / str(data.get("port", target_port)) / "logs" / "aimocker.log"
+    )
+    _echo(f"运行中 (PID {data['pid']})")
+    click.echo(_align_status("地址", f"http://{data.get('host', settings.host)}:{data.get('port', target_port)}"))
+    click.echo(_align_status("启动", _format_time(data.get("started_at", "-"))))
+    click.echo(_align_status("PID 文件", str(pid_path)))
+    click.echo(_align_status("日志文件", saved_log))
+    click.echo(_align_status("数据目录", saved_dir))
+
+
+start_command = click.Command(
+    name="start",
+    callback=_start,
+    params=[*_SERVER_PARAMS, *_START_OPTIONS],
+    help="前台启动 aimocker 服务（默认；-d / --daemon 后台运行）。其余 uvicorn 参数原样透传，详见 aimocker --help。",
+)
+stop_command = click.Command(
+    name="stop",
+    callback=_stop,
+    params=[_PORT_OPTION, _TIMEOUT_OPTION],
+    help="停止后台运行的 aimocker 服务。",
+)
+restart_command = click.Command(
+    name="restart",
+    callback=_restart,
+    params=[*_SERVER_PARAMS, *_RESTART_OPTIONS],
+    help="重启后台服务；不传启动参数时沿用上次的配置。其余 uvicorn 参数原样透传，详见 aimocker --help。",
+)
+status_command = click.Command(
+    name="status",
+    callback=_status,
+    params=[_PORT_OPTION],
+    help="查看后台 aimocker 服务状态。",
+)
+cli.add_command(start_command)
+cli.add_command(stop_command)
+cli.add_command(restart_command)
+cli.add_command(status_command)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """控制台入口。"""
+    global _CURRENT_ARGS
+    args = list(argv) if argv is not None else sys.argv[1:]
+    _CURRENT_ARGS = args
+    cli(args=args, prog_name="aimocker")
