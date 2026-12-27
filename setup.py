@@ -93,7 +93,7 @@ class PublishCommand(Command):
 setup(
     name="aimocker",
     version=read_version(),
-    description="模拟 OpenAI / Anthropic 文本、图片、音频、视频接口，用于开发、测试与演示时替代真实模型联调，不消耗 Token 与调用费用，并可复现错误、延迟等场景（Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos without consuming tokens or incurring model costs, with reproducible errors and delays.）",
+    description="Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos without consuming tokens or incurring model costs, with reproducible errors and delays.",
     long_description=read_long_description(),
     long_description_content_type="text/markdown",
     author="axiner",

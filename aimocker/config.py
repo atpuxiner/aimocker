@@ -61,7 +61,7 @@ class TextConfig(BaseModel):
     """文本输出默认参数。"""
 
     chars: Annotated[int, Field(ge=1)] = 300
-    lang: Literal["zh", "en"] = "zh"
+    lang: Literal["zh", "en"] = "en"
     sse_chunk_size: Annotated[int, Field(ge=1)] = 6
 
 

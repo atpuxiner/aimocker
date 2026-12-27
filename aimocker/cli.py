@@ -56,45 +56,45 @@ _CONFIG_MODELS: dict[str, type[BaseModel]] = {
 
 _ENDPOINTS_HELP = (
     "\b\n"
-    "接口一览（全部启用）：\n"
-    "  文本  POST /v1/chat/completions    OpenAI 风格，支持 stream\n"
-    "  文本  POST /v1/messages            Anthropic 风格，支持 stream\n"
-    "  图片  POST /v1/images/generations  返回 url/b64_json（png / jpg / jpeg / bmp / tiff / tif / webp / gif）\n"
-    "  音频  POST /v1/audio/speech        返回 url（mp3 / opus / aac / flac / wav / pcm）\n"
-    "  视频  POST /v1/videos/generations  返回 url（mp4 / webm / mov）\n"
-    "  通用  GET /media/{name:path}、GET /health、GET /docs（--disable-docs 可关闭）\n"
+    "Endpoints (all enabled):\n"
+    "  Text  POST /v1/chat/completions    OpenAI style, supports stream\n"
+    "  Text  POST /v1/messages            Anthropic style, supports stream\n"
+    "  Image POST /v1/images/generations  returns url/b64_json (png / jpg / jpeg / bmp / tiff / tif / webp / gif)\n"
+    "  Audio POST /v1/audio/speech        returns url (mp3 / opus / aac / flac / wav / pcm)\n"
+    "  Video POST /v1/videos/generations  returns url (mp4 / webm / mov)\n"
+    "  Misc  GET /media/{name:path}, GET /health, GET /docs (disable with --disable-docs)\n"
     "\n"
     "\b\n"
-    "output_config（请求体平铺，按当前接口覆盖默认值）：\n"
-    "  文本  chars=300, lang=zh/en, sse_chunk_size=6\n"
-    "  图片  width=512, height=512, format=png, response_format=url/b64_json\n"
-    "  音频  sample_rate=24000, seconds=3.0, format=mp3, response_format=url/bytes\n"
-    "  视频  width=320, height=240, fps=12, frames=36, format=mp4, response_format=url/bytes\n"
-    "  标准字段  n（图片张数 1-10）、size=WxH（图片/视频）、duration（视频秒数）、voice（音频音色）\n"
-    '  示例  {"prompt": "一只猫", "output_config": {"format": "jpg"}}\n'
-    "  默认参数  start --text-config / --image-config / --audio-config / --video-config（JSON 字符串，或 AIMOCKER_*_CONFIG 环境变量）\n"
+    "output_config (flat in request body, overrides defaults per endpoint):\n"
+    "  Text  chars=300, lang=zh/en (default en), sse_chunk_size=6\n"
+    "  Image width=512, height=512, format=png, response_format=url/b64_json\n"
+    "  Audio sample_rate=24000, seconds=3.0, format=mp3, response_format=url/bytes\n"
+    "  Video width=320, height=240, fps=12, frames=36, format=mp4, response_format=url/bytes\n"
+    "  Standard fields  n (image count 1-10), size=WxH (image/video), duration (video seconds), voice (audio)\n"
+    '  Example  {"prompt": "A cat", "output_config": {"format": "jpg"}}\n'
+    "  Default config  start --text-config / --image-config / --audio-config / --video-config (JSON string, or AIMOCKER_*_CONFIG env vars)\n"
     "\n"
     "\b\n"
-    "mock_response（模拟返回，仍符合真实 API 协议）：\n"
-    "  content=模拟内容（字符串/JSON对象/data:<mime>;base64,...），status_code=200（100–599）\n"
-    "  error=错误详情（提供时走错误响应，状态码默认 400），headers 可选；按状态码匹配官方默认类型/错误码\n"
-    "    OpenAI 支持 message/type/code/param；Anthropic 支持 message/type/code/request_id（code 写入 error.details.error_code）\n"
-    '  示例  {"messages": [...], "mock_response": {"content": "{\\"ok\\": true}"}}\n'
+    "mock_response (mocked response, still conforms to real API protocols):\n"
+    "  content=mock content (string / JSON object / data:<mime>;base64,...), status_code=200 (100-599)\n"
+    "  error=error details (triggers error response, status defaults to 400), headers optional; official default type/code matched by status\n"
+    "    OpenAI supports message/type/code/param; Anthropic supports message/type/code/request_id (code goes to error.details.error_code)\n"
+    '  Example  {"messages": [...], "mock_response": {"content": "{\\"ok\\": true}"}}\n'
     "\n"
     "\b\n"
-    "mock_sleep（模拟耗时，扩展字段）：\n"
-    "  请求体平铺 mock_sleep=秒数（0-300，数字），对所有 POST 接口生效（含认证失败与模拟错误）\n"
-    "  响应头 X-Mock-Sleep-Ms 返回设定毫秒数；非法值返回 400；可与 mock_response 同用\n"
-    '  示例  {"messages": [...], "mock_sleep": 0.5}\n'
+    "mock_sleep (simulated latency, extension field):\n"
+    "  flat in request body: mock_sleep=seconds (0-300, number), applies to all POST endpoints (including auth failure and mocked errors)\n"
+    "  Response header X-Mock-Sleep-Ms returns the milliseconds; invalid values return 400; works with mock_response\n"
+    '  Example  {"messages": [...], "mock_sleep": 0.5}\n'
     "\n"
     "\b\n"
-    "多实例（不同端口可同时运行）：\n"
-    "  aimocker start -d --port 8901    # 与 8902 并存，各端口独立 PID、日志与媒体\n"
+    "Multiple instances (different ports run simultaneously):\n"
+    "  aimocker start -d --port 8901    # coexists with 8902, each port has its own PID, logs and media\n"
     "  aimocker status --port 8901 / stop --port 8901 / restart --port 8901\n"
-    "  不指定 --port 时，start 监听默认 8900，status / stop / restart 也只操作 8900 的后台实例（AIMOCKER_PORT 可改默认端口）\n"
-    "  PID 文件：<默认数据目录>/<port>/aimocker.pid（固定位置，与 --data-dir 无关，管理命令据此定位实例）\n"
-    "  日志文件：<data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
-    "  数据目录：<data_dir>（默认即 <默认数据目录>；日志与媒体在 <data_dir>/<port>/）"
+    "  Without --port, start listens on 8900 and status / stop / restart operate on the 8900 daemon (AIMOCKER_PORT changes the default port)\n"
+    "  PID file: <default data dir>/<port>/aimocker.pid (fixed location, independent of --data-dir, used by management commands)\n"
+    "  Log files: <data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
+    "  Data dir: <data_dir> (defaults to <default data dir>; logs and media live under <data_dir>/<port>/)"
 )
 
 
@@ -115,19 +115,19 @@ def _echo(message: str, *, err: bool = False) -> None:
 
 
 def _error(message: str, *, log_file: Path | None = None) -> None:
-    _echo(f"失败：{message}", err=True)
+    _echo(f"failed: {message}", err=True)
     if log_file is not None:
-        click.echo(_align_status("日志文件", str(log_file)), err=True)
+        click.echo(_align_status("Log file", str(log_file)), err=True)
 
 
 def _not_running(pid_path: Path) -> None:
-    _echo("未运行")
-    click.echo(_align_status("PID 文件", str(pid_path)))
+    _echo("not running")
+    click.echo(_align_status("PID file", str(pid_path)))
 
 
 def _already_running(pid: int, hint: str) -> None:
-    _echo(f"已在运行 (PID {pid})")
-    click.echo(_align_status("提示", hint))
+    _echo(f"already running (PID {pid})")
+    click.echo(_align_status("Hint", hint))
 
 
 _WAIT_OPTION = click.Option(
@@ -135,27 +135,29 @@ _WAIT_OPTION = click.Option(
     type=float,
     default=10.0,
     show_default=True,
-    help="等待服务就绪的秒数，0 表示不等待",
+    help="Seconds to wait for the service to be ready; 0 disables waiting",
 )
 _PORT_OPTION = click.Option(
     ["--port"],
     type=int,
     default=None,
-    help=f"按端口定位后台实例（默认 {settings.port}）",
+    help=f"Target daemon port (default {settings.port})",
 )
 _TIMEOUT_OPTION = click.Option(
     ["--timeout"],
     type=float,
     default=5.0,
     show_default=True,
-    help="等待进程退出的秒数",
+    help="Seconds to wait for the process to exit",
 )
 
 _START_OPTIONS = [
-    click.Option(["-d", "--daemon"], is_flag=True, help="后台运行（写 PID 文件与日志）"),
-    click.Option(["-f", "--foreground"], is_flag=True, hidden=True, help="前台运行（默认，供后台子进程使用）"),
+    click.Option(["-d", "--daemon"], is_flag=True, help="Run in the background (write PID file and logs)"),
+    click.Option(
+        ["-f", "--foreground"], is_flag=True, hidden=True, help="Run in the foreground (default, for daemon child)"
+    ),
     _WAIT_OPTION,
-    click.Option(["--force"], is_flag=True, help="若已有实例在运行，先停止再启动"),
+    click.Option(["--force"], is_flag=True, help="Stop an existing instance before starting"),
 ]
 _RESTART_OPTIONS = [_WAIT_OPTION, _TIMEOUT_OPTION]
 _DAEMON_OPTIONS = [*_START_OPTIONS, _TIMEOUT_OPTION]
@@ -309,43 +311,43 @@ def _run_server(**kwargs: Any) -> None:
 
 
 _SERVER_PARAMS = [
-    click.Option(["--host"], default=None, help=f"监听地址（默认 {settings.host}）"),
-    click.Option(["--port"], type=int, default=None, help=f"监听端口（默认 {settings.port}）"),
+    click.Option(["--host"], default=None, help=f"Bind host (default {settings.host})"),
+    click.Option(["--port"], type=int, default=None, help=f"Listen port (default {settings.port})"),
     click.Option(
         ["--api-key"],
         default=None,
-        help="API Key；指定后 /v1/* 必须提供匹配的 Bearer / x-api-key，不指定则无需认证",
+        help="API key; when set, /v1/* requires a matching Bearer / x-api-key, otherwise no auth",
     ),
     click.Option(
         ["--data-dir"],
         type=click.Path(file_okay=False),
         default=None,
-        help="数据根目录，存放日志与媒体（PID 文件固定在默认数据目录）",
+        help="Data root for logs and media (PID file stays in the default data dir)",
     ),
     click.Option(
         ["--disable-docs"],
         is_flag=True,
-        help="关闭 /docs 与 /openapi.json（默认开启）",
+        help="Disable /docs and /openapi.json (enabled by default)",
     ),
     click.Option(
         ["--text-config"],
         default=None,
-        help="文本默认输出参数（JSON 字符串，如 '{\"chars\": 100}'）",
+        help='Default text output config (JSON string, e.g. \'{"chars": 100}\')',
     ),
     click.Option(
         ["--image-config"],
         default=None,
-        help='图片默认输出参数（JSON 字符串，如 \'{"format": "webp"}\'）',
+        help='Default image output config (JSON string, e.g. \'{"format": "webp"}\')',
     ),
     click.Option(
         ["--audio-config"],
         default=None,
-        help="音频默认输出参数（JSON 字符串，如 '{\"seconds\": 5}'）",
+        help='Default audio output config (JSON string, e.g. \'{"seconds": 5}\')',
     ),
     click.Option(
         ["--video-config"],
         default=None,
-        help="视频默认输出参数（JSON 字符串，如 '{\"fps\": 24}'）",
+        help='Default video output config (JSON string, e.g. \'{"fps": 24}\')',
     ),
     *_uvicorn_params(),
 ]
@@ -354,8 +356,8 @@ _SERVER_PARAMS = [
 @click.group(
     name="aimocker",
     no_args_is_help=True,
-    help="AI Mock Server — 模拟文本 / 图片 / 音频 / 视频 AI 接口的 Mock 服务。\n\n"
-    "其余 uvicorn 参数在 start / restart 子命令中透传，执行 aimocker start --help 查看。",
+    help="Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos.\n\n"
+    "Extra uvicorn options are forwarded to start / restart; see aimocker start --help.",
     epilog=_ENDPOINTS_HELP,
 )
 @click.version_option(__version__, prog_name="aimocker")
@@ -592,20 +594,20 @@ def _wait_ready(pid: int, host: str, port: int, timeout: float, log_file: Path, 
 
     while time.monotonic() < deadline:
         if has_bind_error():
-            _error(f"端口 {port} 已被占用", log_file=log_file)
+            _error(f"port {port} is already in use", log_file=log_file)
             return False
         if not _pid_alive(pid):
-            _error("进程已退出", log_file=log_file)
+            _error("process exited", log_file=log_file)
             return False
         with suppress(OSError), urllib.request.urlopen(url, timeout=0.5) as resp:
             if '"aimocker"' in resp.read().decode("utf-8", "replace") and _pid_alive(pid):
                 # 旧进程可能仍占用端口，稍等并复核子进程存活与绑定错误
                 time.sleep(0.5)
                 if _pid_alive(pid) and not has_bind_error():
-                    click.echo(_align_status("服务就绪", url))
+                    click.echo(_align_status("Service ready", url))
                     return True
         time.sleep(0.2)
-    _error(f"等待就绪超时（{timeout:g}s）", log_file=log_file)
+    _error(f"timed out waiting for readiness ({timeout:g}s)", log_file=log_file)
     return False
 
 
@@ -682,10 +684,10 @@ def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_
             "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         },
     )
-    _echo(f"已在后台启动 (PID {proc.pid})")
-    click.echo(_align_status("PID 文件", str(pid_file)))
-    click.echo(_align_status("日志文件", str(log_file)))
-    click.echo(_align_status("数据目录", str(data_dir())))
+    _echo(f"started in background (PID {proc.pid})")
+    click.echo(_align_status("PID file", str(pid_file)))
+    click.echo(_align_status("Log file", str(log_file)))
+    click.echo(_align_status("Data dir", str(data_dir())))
     if wait > 0:
         try:
             ready = _wait_ready(proc.pid, host, actual_port, wait, log_file, log_offset)
@@ -750,10 +752,10 @@ def _start(**kwargs: Any) -> None:
         active = _load_running(pid_path)
         if active:
             if not force:
-                _already_running(active["pid"], "可用 --force 重启或执行 aimocker stop")
+                _already_running(active["pid"], "use --force to restart or run aimocker stop")
                 return
             if not _stop_pid(active["pid"], _TIMEOUT_OPTION.default):
-                _error(f"无法停止旧进程 (PID {active['pid']})")
+                _error(f"failed to stop previous process (PID {active['pid']})")
                 return
             _clear_pid_file(fd)
             time.sleep(0.3)  # 等待端口释放
@@ -779,11 +781,11 @@ def _stop(timeout: float, port: int | None) -> None:
             return
         pid = data["pid"]
         if not _stop_pid(pid, timeout):
-            _error(f"进程 {pid} 未在 {timeout:g}s 内退出")
-            click.echo(_align_status("PID 文件", f"{pid_path}（保留，请手动检查）"), err=True)
+            _error(f"process {pid} did not exit within {timeout:g}s")
+            click.echo(_align_status("PID file", f"{pid_path} (kept, please inspect manually)"), err=True)
             return
         _clear_pid_file(fd)
-        _echo(f"已停止 (PID {pid})")
+        _echo(f"stopped (PID {pid})")
 
 
 def _restart(**kwargs: Any) -> None:
@@ -836,37 +838,39 @@ def _status(port: int | None) -> None:
     saved_log = data.get("log_file") or str(
         Path(saved_dir) / str(data.get("port", target_port)) / "logs" / "aimocker.log"
     )
-    _echo(f"运行中 (PID {data['pid']})")
-    click.echo(_align_status("地址", f"http://{data.get('host', settings.host)}:{data.get('port', target_port)}"))
-    click.echo(_align_status("启动", _format_time(data.get("started_at", "-"))))
-    click.echo(_align_status("PID 文件", str(pid_path)))
-    click.echo(_align_status("日志文件", saved_log))
-    click.echo(_align_status("数据目录", saved_dir))
+    _echo(f"running (PID {data['pid']})")
+    click.echo(_align_status("Address", f"http://{data.get('host', settings.host)}:{data.get('port', target_port)}"))
+    click.echo(_align_status("Started", _format_time(data.get("started_at", "-"))))
+    click.echo(_align_status("PID file", str(pid_path)))
+    click.echo(_align_status("Log file", saved_log))
+    click.echo(_align_status("Data dir", saved_dir))
 
 
 start_command = click.Command(
     name="start",
     callback=_start,
     params=[*_SERVER_PARAMS, *_START_OPTIONS],
-    help="前台启动 aimocker 服务（默认；-d / --daemon 后台运行）。其余 uvicorn 参数原样透传，详见 aimocker --help。",
+    help="Start the aimocker service in the foreground (default; use -d / --daemon for background). "
+    "Extra uvicorn options are forwarded; see aimocker --help.",
 )
 stop_command = click.Command(
     name="stop",
     callback=_stop,
     params=[_PORT_OPTION, _TIMEOUT_OPTION],
-    help="停止后台运行的 aimocker 服务。",
+    help="Stop the background aimocker service.",
 )
 restart_command = click.Command(
     name="restart",
     callback=_restart,
     params=[*_SERVER_PARAMS, *_RESTART_OPTIONS],
-    help="重启后台服务；不传启动参数时沿用上次的配置。其余 uvicorn 参数原样透传，详见 aimocker --help。",
+    help="Restart the background service; without options, reuse the previous config. "
+    "Extra uvicorn options are forwarded; see aimocker --help.",
 )
 status_command = click.Command(
     name="status",
     callback=_status,
     params=[_PORT_OPTION],
-    help="查看后台 aimocker 服务状态。",
+    help="Show the status of the background aimocker service.",
 )
 cli.add_command(start_command)
 cli.add_command(stop_command)
