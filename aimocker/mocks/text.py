@@ -577,7 +577,9 @@ class TextMock(BaseMock[str]):
                     piece = self._en_phrase()
                 elif r < 0.97:
                     if pieces and pieces[-1].endswith(" "):
-                        pieces[-1] = pieces[-1].rstrip()
+                        trimmed = pieces[-1].rstrip()
+                        total -= len(pieces[-1]) - len(trimmed)
+                        pieces[-1] = trimmed
                     piece = f"{random.choice(PUNCT_EN)} "
                 else:
                     piece = "\n"

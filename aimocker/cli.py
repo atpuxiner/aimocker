@@ -355,14 +355,17 @@ _SERVER_PARAMS = [
 
 @click.group(
     name="aimocker",
-    no_args_is_help=True,
+    invoke_without_command=True,
     help="Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos.\n\n"
     "Extra uvicorn options are forwarded to start / restart; see aimocker start --help.",
     epilog=_ENDPOINTS_HELP,
 )
 @click.version_option(__version__, prog_name="aimocker")
-def cli() -> None:
+@click.pass_context
+def cli(ctx: click.Context) -> None:
     """aimocker 命令行入口。"""
+    if ctx.invoked_subcommand is None:
+        click.echo(ctx.get_help())
 
 
 def _has_arg(name: str) -> bool:
