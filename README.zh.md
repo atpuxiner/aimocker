@@ -4,7 +4,15 @@
 
 模拟 OpenAI / Anthropic 文本、图片、音频、视频接口，用于开发、测试与演示时替代真实模型联调，不消耗 Token 与调用费用，并可复现错误、延迟等场景。
 
-## 启动
+## 安装
+
+需要 Python 3.12 及以上。
+
+```bash
+pip install aimocker
+```
+
+## 快速开始
 
 ```bash
 aimocker                                   # 帮助与命令列表

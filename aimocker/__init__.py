@@ -7,7 +7,7 @@
 @history
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 from aimocker.app import create_app
 from aimocker.config import Settings, ensure_media_dir, settings

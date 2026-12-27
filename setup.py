@@ -113,9 +113,6 @@ setup(
         "imageio-ffmpeg>=0.8",
         "toollib>=2.2",
     ],
-    extras_require={
-        "dev": ["build", "twine", "ruff", "basedpyright"],
-    },
     entry_points={
         "console_scripts": ["aimocker=aimocker.cli:main"],
     },

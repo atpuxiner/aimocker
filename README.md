@@ -4,6 +4,14 @@
 
 Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos without consuming tokens or incurring model costs, with reproducible errors and delays.
 
+## Installation
+
+Requires Python 3.12+.
+
+```bash
+pip install aimocker
+```
+
 ## Getting Started
 
 ```bash
