@@ -48,6 +48,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 | 音频 | `POST /v1/audio/speech`       | 生成 mp3 / opus / aac / flac / wav / pcm，返回 `url` / `bytes`   |
 | 视频 | `POST /v1/videos/generations` | 同步生成 mp4 / webm / mov，返回 `url` / `bytes`                  |
 
+- 模型：`model` 可传任意名称并原样回显；不传时使用 `mock-*` 默认名。
 - 辅助路由：`GET /media/{name:path}`（媒体下载）、`GET /health`、`GET /docs`、`GET /openapi.json`；`--disable-docs` 或 `AIMOCKER_DISABLE_DOCS=1` 关闭文档。
 
 ## 输出配置

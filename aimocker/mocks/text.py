@@ -789,7 +789,7 @@ def create_router(cfg: Settings) -> APIRouter:
         mock_resp, error = mock.mock_response(data, style="anthropic")
         if error is not None:
             return error
-        model = str(data.get("model") or "mock-claude")
+        model = str(data.get("model") or "mock-text")
         out = merge_output(cfg.text_config, data)
         text = mock_text(mock_resp) if mock_resp and mock_resp.has_content else mock.generate(out=out)
         msg_id = f"msg_{uuid7().hex}"

@@ -63,6 +63,7 @@ _ENDPOINTS_HELP = (
     "  Audio POST /v1/audio/speech        returns url (mp3 / opus / aac / flac / wav / pcm)\n"
     "  Video POST /v1/videos/generations  returns url (mp4 / webm / mov)\n"
     "  Misc  GET /media/{name:path}, GET /health, GET /docs (disable with --disable-docs)\n"
+    "  Model any model name is accepted and echoed back; omit it to use a mock-* default\n"
     "\n"
     "\b\n"
     "output_config (flat in request body, overrides defaults per endpoint):\n"
@@ -356,7 +357,8 @@ _SERVER_PARAMS = [
 @click.group(
     name="aimocker",
     invoke_without_command=True,
-    help="Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos.\n\n"
+    help="Mock OpenAI / Anthropic text, image, audio and video APIs for development, testing and demos "
+    "without consuming tokens or incurring model costs, with reproducible errors and delays.\n\n"
     "Extra uvicorn options are forwarded to start / restart; see aimocker start --help.",
     epilog=_ENDPOINTS_HELP,
 )

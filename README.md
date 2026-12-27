@@ -48,6 +48,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 | Audio | `POST /v1/audio/speech`       | Generates mp3 / opus / aac / flac / wav / pcm, returns `url` / `bytes`   |
 | Video | `POST /v1/videos/generations` | Synchronously generates mp4 / webm / mov, returns `url` / `bytes`        |
 
+- Model: any `model` name is accepted and echoed back; omit it to use a `mock-*` default.
 - Utility routes: `GET /media/{name:path}` (media download), `GET /health`, `GET /docs`, `GET /openapi.json`; disable docs with `--disable-docs` or `AIMOCKER_DISABLE_DOCS=1`.
 
 ## Output Config
