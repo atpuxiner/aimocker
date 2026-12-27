@@ -119,7 +119,7 @@ setup(
     entry_points={
         "console_scripts": ["aimocker=aimocker.cli:main"],
     },
-    keywords=["aimocker", "ai", "mock", "mock-server", "api-mock", "fake-api"],
+    keywords=["aimocker", "aimock", "ai", "mock", "mock-server", "api-mock", "fake-api"],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Framework :: FastAPI",
