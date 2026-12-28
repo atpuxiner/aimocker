@@ -117,7 +117,18 @@ setup(
     entry_points={
         "console_scripts": ["aimocker=aimocker.cli:main"],
     },
-    keywords=["aimocker", "aimock", "ai", "mock", "mock-server", "api-mock", "fake-api"],
+    keywords=[
+        "aimocker",
+        "aimock",
+        "openai",
+        "anthropic",
+        "claude",
+        "llm",
+        "mock-api",
+        "api-mock",
+        "mock-server",
+        "testing",
+    ],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Framework :: FastAPI",
