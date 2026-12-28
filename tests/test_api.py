@@ -775,7 +775,7 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/messages 同步",
         "url": "/v1/messages",
         "payload": {
-            "model": "mock-claude",
+            "model": "mock-text",
             "messages": [{"role": "user", "content": "hello"}],
             "output_config": {"chars": 32, "lang": "en"},
         },
@@ -793,7 +793,7 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/messages 流式",
         "url": "/v1/messages",
         "payload": {
-            "model": "mock-claude",
+            "model": "mock-text",
             "messages": [{"role": "user", "content": "hello"}],
             "stream": True,
             "output_config": {"chars": 16},
@@ -936,7 +936,7 @@ CASES: list[dict[str, Any]] = [
         )
     ],
     {"title": "错误请求方法 — 405", "url": "/v1/chat/completions", "method": "GET", "expect": {"status": 405}},
-    # --- mock_response 模拟返回 ---
+    # --- mock_response 模拟响应 ---
     {
         "title": "mock_response — 文本字符串内容与响应头",
         "url": "/v1/chat/completions",
@@ -1073,29 +1073,29 @@ CASES: list[dict[str, Any]] = [
         "expect": {"status": 400, "body_contains": "invalid mock_response.status_code"},
     },
     *_error_code_cases(),
-    # --- mock_sleep 模拟耗时 ---
+    # --- mock_latency 模拟延迟 ---
     {
-        "title": "mock_sleep — 0.25s 与响应头",
+        "title": "mock_latency — 0.25s 与响应头",
         "url": "/v1/chat/completions",
-        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_sleep": 0.25},
-        "expect": {"headers": {"X-Mock-Sleep-Ms": "250"}},
+        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_latency": 0.25},
+        "expect": {"headers": {"X-Mock-Latency-Ms": "250"}},
         "min_elapsed": 0.22,
         "detail": "0.25s",
     },
     {
-        "title": "mock_sleep — 与 mock_response 同用",
+        "title": "mock_latency — 与 mock_response 同用",
         "url": "/v1/chat/completions",
         "payload": {
             "messages": [{"role": "user", "content": "hi"}],
-            "mock_sleep": 0.1,
+            "mock_latency": 0.1,
             "mock_response": {"content": "slow-ok"},
         },
         "expect": {"json": {"choices.0.message.content": "slow-ok"}},
     },
     {
-        "title": "mock_sleep — 非法值应 400",
+        "title": "mock_latency — 非法值应 400",
         "url": "/v1/chat/completions",
-        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_sleep": -1},
+        "payload": {"messages": [{"role": "user", "content": "hi"}], "mock_latency": -1},
         "expect": {"status": 400},
     },
     # --- 请求 ID ---

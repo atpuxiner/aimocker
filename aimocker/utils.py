@@ -55,7 +55,7 @@ _SIZE_SEP = re.compile(r"[xX*]")
 
 @dataclass
 class MockResponse:
-    """请求体 mock_response 模拟返回参数。"""
+    """请求体 mock_response 模拟响应参数。"""
 
     status_code: int = 200
     content: object = None

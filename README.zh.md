@@ -67,9 +67,9 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 图片、音频、视频默认落盘并返回 `url`（`b64_json` / `bytes` 模式直接返回内容）；音频响应含 `X-Audio-Duration-Ms`，视频响应含 `X-Video-Duration-Ms` 与 `duration_ms`。
 - 请求示例：`{"prompt": "一只猫", "output_config": {"format": "webp"}}`。
 
-## 模拟返回（mock_response）
+## 模拟响应（mock_response）
 
-请求体可传 `mock_response` 模拟返回内容，仍套用真实 API 的响应结构与错误体：
+请求体可传 `mock_response` 模拟响应内容，仍套用真实 API 的响应结构与错误体：
 
 ```json
 {
@@ -90,16 +90,16 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 `mock_response` 是 aimocker 扩展字段；API Key 认证仍先执行，Key 不匹配返回 401。
 
-## 模拟耗时（mock_sleep）
+## 模拟延迟（mock_latency）
 
-请求体可传 `mock_sleep`（`0`–`300` 秒，数字）模拟延迟，可与 `mock_response` 同用：
+请求体可传 `mock_latency`（`0`–`300` 秒，数字）模拟延迟，可与 `mock_response` 同用：
 
 ```json
-{ "messages": [{ "role": "user", "content": "hello" }], "mock_sleep": 0.5 }
+{ "messages": [{ "role": "user", "content": "hello" }], "mock_latency": 0.5 }
 ```
 
 - 对携带该字段的 POST 请求生效（含认证失败与模拟错误），异步等待不阻塞其他请求。
-- 响应头 `X-Mock-Sleep-Ms` 返回设定毫秒数；非法值（负数、非数字、超过 300）返回 `400`。
+- 响应头 `X-Mock-Latency-Ms` 返回设定毫秒数；非法值（负数、非数字、超过 300）返回 `400`。
 
 ## 日志
 

@@ -90,16 +90,16 @@ Pass `mock_response` in the request body to mock the response content while keep
 
 `mock_response` is an aimocker extension; API key auth always runs first and a mismatched key returns 401.
 
-## Mock Latency (`mock_sleep`)
+## Mock Latency (`mock_latency`)
 
-Pass `mock_sleep` (a number in `0`–`300` seconds) to simulate latency; can be combined with `mock_response`:
+Pass `mock_latency` (a number in `0`–`300` seconds) to simulate latency; can be combined with `mock_response`:
 
 ```json
-{ "messages": [{ "role": "user", "content": "hello" }], "mock_sleep": 0.5 }
+{ "messages": [{ "role": "user", "content": "hello" }], "mock_latency": 0.5 }
 ```
 
 - Applies to POST requests carrying the field (including auth failures and mocked errors); async waiting does not block other requests.
-- Response header `X-Mock-Sleep-Ms` returns the milliseconds; invalid values (negative, non-numeric, > 300) return `400`.
+- Response header `X-Mock-Latency-Ms` returns the milliseconds; invalid values (negative, non-numeric, > 300) return `400`.
 
 ## Logging
 

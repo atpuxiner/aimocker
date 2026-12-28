@@ -83,10 +83,10 @@ _ENDPOINTS_HELP = (
     '  Example  {"messages": [...], "mock_response": {"content": "{\\"ok\\": true}"}}\n'
     "\n"
     "\b\n"
-    "mock_sleep (simulated latency, extension field):\n"
-    "  flat in request body: mock_sleep=seconds (0-300, number), applies to all POST endpoints (including auth failure and mocked errors)\n"
-    "  Response header X-Mock-Sleep-Ms returns the milliseconds; invalid values return 400; works with mock_response\n"
-    '  Example  {"messages": [...], "mock_sleep": 0.5}\n'
+    "mock_latency (mocked latency, extension field):\n"
+    "  flat in request body: mock_latency=seconds (0-300, number), applies to all POST endpoints (including auth failure and mocked errors)\n"
+    "  Response header X-Mock-Latency-Ms returns the milliseconds; invalid values return 400; works with mock_response\n"
+    '  Example  {"messages": [...], "mock_latency": 0.5}\n'
     "\n"
     "\b\n"
     "Multiple instances (different ports run simultaneously):\n"
@@ -807,7 +807,7 @@ def _restart(**kwargs: Any) -> None:
         active = _load_running(pid_path)
         saved = active.get("cmdline") if active else None
         if active and not _stop_pid(active["pid"], timeout):
-            _error(f"无法停止旧进程 (PID {active['pid']})，已取消重启")
+            _error(f"failed to stop previous process (PID {active['pid']}), restart cancelled")
             return
         if active:
             _clear_pid_file(fd)
