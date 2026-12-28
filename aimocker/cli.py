@@ -59,19 +59,19 @@ _ENDPOINTS_HELP = (
     "Endpoints (all enabled):\n"
     "  Text  POST /v1/chat/completions    OpenAI style, supports stream\n"
     "  Text  POST /v1/messages            Anthropic style, supports stream\n"
-    "  Image POST /v1/images/generations  returns url/b64_json (png / jpg / jpeg / bmp / tiff / tif / webp / gif)\n"
-    "  Audio POST /v1/audio/speech        returns url (mp3 / opus / aac / flac / wav / pcm)\n"
-    "  Video POST /v1/videos/generations  returns url (mp4 / webm / mov)\n"
-    "  Misc  GET /media/{name:path}, GET /health, GET /docs (disable with --disable-docs)\n"
+    "  Image POST /v1/images/generations  returns b64_json (png / jpg / jpeg / bmp / tiff / tif / webp / gif), url optional\n"
+    "  Audio POST /v1/audio/speech        returns audio bytes (mp3 / opus / aac / flac / wav / pcm), url optional\n"
+    "  Video POST /v1/videos              creates async video job (mp4 / webm / mov); GET /v1/videos[/{id}[/content]], DELETE /v1/videos/{id}\n"
+    "  Misc  GET /media/{name:path}, GET /health, GET /docs, GET /openapi.json (disable with --disable-docs)\n"
     "  Model any model name is accepted and echoed back; omit it to use a mock-* default\n"
     "\n"
     "\b\n"
     "output_config (flat in request body, overrides defaults per endpoint):\n"
     "  Text  chars=300, lang=zh/en (default en), sse_chunk_size=6\n"
-    "  Image width=512, height=512, format=png, response_format=url/b64_json\n"
-    "  Audio sample_rate=24000, seconds=3.0, format=mp3, response_format=url/bytes\n"
-    "  Video width=320, height=240, fps=12, frames=36, format=mp4, response_format=url/bytes\n"
-    "  Standard fields  n (image count 1-10), size=WxH (image/video), duration (video seconds), voice (audio)\n"
+    "  Image width=512, height=512, format=png, response_format=b64_json/url (default b64_json; top-level response_format also overrides)\n"
+    "  Audio sample_rate=24000, seconds=3.0, format=mp3, response_format=bytes/url (default bytes; top-level response_format=<fmt> also overrides)\n"
+    "  Video width=320, height=240, fps=12, frames=36, format=mp4\n"
+    "  Standard fields  n (image count 1-10), size=WxH (image/video), seconds/duration (video duration), voice (audio)\n"
     '  Example  {"prompt": "A cat", "output_config": {"format": "jpg"}}\n'
     "  Default config  start --text-config / --image-config / --audio-config / --video-config (JSON string, or AIMOCKER_*_CONFIG env vars)\n"
     "\n"
@@ -333,7 +333,7 @@ _SERVER_PARAMS = [
     click.Option(
         ["--text-config"],
         default=None,
-        help='Default text output config (JSON string, e.g. \'{"chars": 100}\')',
+        help="Default text output config (JSON string, e.g. '{\"chars\": 100}')",
     ),
     click.Option(
         ["--image-config"],
@@ -343,12 +343,12 @@ _SERVER_PARAMS = [
     click.Option(
         ["--audio-config"],
         default=None,
-        help='Default audio output config (JSON string, e.g. \'{"seconds": 5}\')',
+        help="Default audio output config (JSON string, e.g. '{\"seconds\": 5}')",
     ),
     click.Option(
         ["--video-config"],
         default=None,
-        help='Default video output config (JSON string, e.g. \'{"fps": 24}\')',
+        help="Default video output config (JSON string, e.g. '{\"fps\": 24}')",
     ),
     *_uvicorn_params(),
 ]

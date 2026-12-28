@@ -98,6 +98,8 @@ setup(
     long_description_content_type="text/markdown",
     author="axiner",
     author_email="atpuxiner@163.com",
+    license="MIT",
+    license_files=["LICENSE"],
     packages=find_packages(include=[pkg_name, f"{pkg_name}.*"]),
     python_requires=">=3.12",
     install_requires=[
@@ -109,7 +111,6 @@ setup(
         "uuid-utils>=1.3",
         "pillow>=12.2",
         "numpy>=2.5",
-        "opencv-python-headless>=5.0",
         "imageio-ffmpeg>=0.8",
         "toollib>=2.2",
     ],

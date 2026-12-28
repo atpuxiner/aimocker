@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import os
 import random
 import subprocess
+import threading
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from contextlib import suppress
+from typing import Annotated, TYPE_CHECKING, Any
 
 import imageio_ffmpeg
 import numpy as np
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from PIL import Image, ImageDraw
+from uuid_utils import uuid7
 
 from aimocker.mocks.base import BaseMock, MOCK_LABEL, label_font
 from aimocker.utils import (
     PALETTE,
     Json,
+    MockResponse,
     estimate_tokens,
     media_file_path,
     media_read_bytes,
     media_rel_path,
-    mock_text,
     merge_output,
+    mock_error,
+    mock_text,
     prompt_from,
     read_body,
     size_from_body,
@@ -30,6 +37,11 @@ from aimocker.utils import (
 
 if TYPE_CHECKING:
     from aimocker.config import Settings, VideoConfig
+
+
+class _GenerationCancelled(Exception):
+    """任务被删除时中止后台生成。"""
+
 
 # fmt -> (MIME, ffmpeg 输出参数)
 VIDEO_FORMATS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -63,7 +75,7 @@ VIDEO_FORMATS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-class VideoMock(BaseMock[list[Json]]):
+class VideoMock(BaseMock[tuple[str, int]]):
     """视频生成器。"""
 
     def generate(
@@ -72,9 +84,10 @@ class VideoMock(BaseMock[list[Json]]):
         out: VideoConfig | None = None,
         size: tuple[int, int] | None = None,
         seconds: float | None = None,
-        base_url: str = "",
-    ) -> list[Json]:
-        """同步生成 mp4 / webm / mov，返回含 url 的结果列表。"""
+        on_path: Callable[[str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[str, int]:
+        """同步生成 mp4 / webm / mov，返回 (媒体相对路径, 时长ms)。"""
         cfg = out or self.cfg.video_config
         fmt = cfg.format
         w, h = size or (cfg.width, cfg.height)
@@ -84,6 +97,8 @@ class VideoMock(BaseMock[list[Json]]):
         out_fps = frames / duration
         rel = media_rel_path("vid", fmt)
         path = media_file_path(self.ensure_media_dir(), rel)
+        if on_path is not None:
+            on_path(rel)
         cmd = [
             imageio_ffmpeg.get_ffmpeg_exe(),
             "-hide_banner",
@@ -114,8 +129,12 @@ class VideoMock(BaseMock[list[Json]]):
         patch_bgr = np.asarray(patch)[:, :, ::-1].copy()
         base = np.array(random.choice(PALETTE), dtype=np.int16)
         dx = random.randint(-40, 40)
+        aborted = False
         try:
             for i in range(frames):
+                if cancelled is not None and cancelled():
+                    aborted = True
+                    raise _GenerationCancelled
                 delta = int(i * 160 / frames)
                 shade = np.clip(base + delta, 0, 255).astype(np.uint8)
                 frame = np.zeros((h, w, 3), dtype=np.uint8)
@@ -125,29 +144,78 @@ class VideoMock(BaseMock[list[Json]]):
                 y = max(0, h // 2 - bh // 2)
                 frame[y : y + bh, x : x + bw] = patch_bgr[:bh, :bw]
                 proc.stdin.write(frame.tobytes())
+        except _GenerationCancelled:
+            raise
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"video writer failed: {exc}") from exc
         finally:
             proc.stdin.close()
             err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-            if proc.wait(timeout=30) != 0:
+            if proc.wait(timeout=30) != 0 and not aborted:
                 raise HTTPException(status_code=500, detail=f"video encode failed: {err[:300]}")
-        return [
-            {
-                "url": f"{base_url}/media/{rel}",
-                "revised_prompt": f"mock render of {w}x{h}/{frames}f video",
-                "duration_ms": round(duration * 1000),
-            }
-        ]
+            if aborted:
+                with suppress(OSError):
+                    os.unlink(path)
+        return rel, round(duration * 1000)
+
+
+def _public_job(job: dict[str, Any]) -> Json:
+    """输出 OpenAI Video 对象字段。"""
+    return {
+        "id": job["id"],
+        "object": "video",
+        "model": job["model"],
+        "status": job["status"],
+        "progress": job["progress"],
+        "created_at": job["created_at"],
+        "completed_at": job["completed_at"],
+        "expires_at": job["expires_at"],
+        "size": job["size"],
+        "seconds": job["seconds"],
+        "prompt": job["prompt"],
+        "error": job["error"],
+        "remixed_from_video_id": None,
+    }
 
 
 def create_router(cfg: Settings) -> APIRouter:
-    """构建视频路由。"""
+    """构建视频路由（OpenAI Videos API 形态）。"""
     router = APIRouter(prefix="/v1", tags=["video"])
     mock = VideoMock(cfg)
+    jobs: dict[str, dict[str, Any]] = {}
 
-    @router.post("/videos/generations")
-    async def video_generations(request: Request) -> Response:
+    def _run_job(job: dict[str, Any], out: VideoConfig, size: tuple[int, int] | None, seconds: float | None):
+        """后台生成视频并更新任务状态。"""
+        job["status"] = "in_progress"
+        job["progress"] = 10
+        try:
+            rel, duration_ms = mock.generate(
+                out=out,
+                size=size,
+                seconds=seconds,
+                on_path=lambda p: job.update(rel=p),
+                cancelled=lambda: bool(job.get("cancel")),
+            )
+            job.update(
+                rel=rel,
+                mime=VIDEO_FORMATS[out.format][0],
+                duration_ms=duration_ms,
+                status="completed",
+                progress=100,
+                completed_at=int(time.time()),
+            )
+        except _GenerationCancelled:
+            return
+        except Exception as exc:
+            job.update(
+                status="failed",
+                progress=100,
+                completed_at=int(time.time()),
+                error={"code": "server_error", "message": str(exc)},
+            )
+
+    @router.post("/videos")
+    async def videos_create(request: Request) -> Response:
         data = await read_body(request)
         mock_resp, error = mock.mock_response(data)
         if error is not None:
@@ -156,56 +224,91 @@ def create_router(cfg: Settings) -> APIRouter:
         in_tokens = estimate_tokens(prompt)
         out = merge_output(cfg.video_config, data)
         size = size_from_body(data)
+        w, h = size or (out.width, out.height)
+        raw_seconds = data.get("seconds") if data.get("seconds") is not None else data.get("duration")
         seconds: float | None = None
-        if data.get("duration") is not None:
+        if raw_seconds is not None:
             try:
-                seconds = float(data["duration"])
+                seconds = float(raw_seconds)
             except (TypeError, ValueError) as exc:
-                raise HTTPException(status_code=400, detail=f"invalid duration: {data['duration']}") from exc
+                raise HTTPException(status_code=400, detail=f"invalid seconds: {raw_seconds}") from exc
             if seconds <= 0:
-                raise HTTPException(status_code=400, detail=f"invalid duration: {seconds}")
-        base_url = str(request.base_url).rstrip("/")
+                raise HTTPException(status_code=400, detail=f"invalid seconds: {seconds}")
         duration_ms = round((seconds if seconds is not None else out.frames / out.fps) * 1000)
+        seconds_str = f"{seconds if seconds is not None else duration_ms / 1000:g}"
+        base_url = str(request.base_url).rstrip("/")
         status = mock.mock_status(mock_resp)
+        headers = mock.mock_headers(mock_resp, {"X-Video-Duration-Ms": str(duration_ms)})
+        job: dict[str, Any] = {
+            "id": f"video_{uuid7().hex}",
+            "model": str(data.get("model") or "mock-video"),
+            "status": "queued",
+            "progress": 0,
+            "created_at": int(time.time()),
+            "completed_at": None,
+            "expires_at": None,
+            "size": f"{w}x{h}",
+            "seconds": seconds_str or "0",
+            "prompt": prompt,
+            "error": None,
+            "cancel": False,
+            "rel": "",
+            "mime": VIDEO_FORMATS[out.format][0],
+            "duration_ms": duration_ms,
+            "headers": headers,
+            "input_tokens": in_tokens,
+        }
+        jobs[job["id"]] = job
         if mock_resp and mock_resp.has_content:
-            saved = mock.mock_media(mock_resp, prefix="vid", default_ext="mp4", base_url=base_url)
-            headers = mock.mock_headers(mock_resp, {"X-Video-Duration-Ms": str(duration_ms)})
-            url = saved[1] if saved else mock_text(mock_resp)
-            if out.response_format == "bytes":
-                if saved:
-                    raw = media_read_bytes(mock.ensure_media_dir(), saved[0], remove=True)
-                    media_type = saved[2]
-                else:
-                    raw = mock_text(mock_resp).encode("utf-8")
-                    media_type = VIDEO_FORMATS[out.format][0]
-                return Response(content=raw, media_type=media_type, headers=headers, status_code=status)
-            return JSONResponse(
-                content={
-                    "created": int(time.time()),
-                    "data": [{"url": url, "revised_prompt": prompt, "duration_ms": duration_ms}],
-                    "usage": {"total_tokens": in_tokens + 1, "input_tokens": in_tokens, "output_tokens": 1},
-                },
-                headers=headers,
-                status_code=status,
-            )
-        items = mock.generate(out=out, size=size, seconds=seconds, base_url=base_url)
-        headers = mock.mock_headers(mock_resp, {"X-Video-Duration-Ms": str(items[0]["duration_ms"])})
-        if out.response_format == "bytes":
-            rel = items[0]["url"].rsplit("/media/", 1)[-1]
-            raw = media_read_bytes(mock.ensure_media_dir(), rel, remove=True)
-            return Response(content=raw, media_type=VIDEO_FORMATS[out.format][0], headers=headers, status_code=status)
-        return JSONResponse(
-            content={
-                "created": int(time.time()),
-                "data": items,
-                "usage": {
-                    "total_tokens": in_tokens + len(items),
-                    "input_tokens": in_tokens,
-                    "output_tokens": len(items),
-                },
-            },
-            headers=headers,
-            status_code=status,
+            saved = mock.mock_media(mock_resp, prefix="vid", default_ext=out.format, base_url=base_url)
+            if saved:
+                job.update(rel=saved[0], mime=saved[2])
+            else:
+                rel = media_rel_path("vid", out.format)
+                with open(media_file_path(mock.ensure_media_dir(), rel), "wb") as f:
+                    f.write(mock_text(mock_resp).encode("utf-8"))
+                job["rel"] = rel
+            job.update(status="completed", progress=100, completed_at=int(time.time()))
+            created = _public_job(job)
+        else:
+            created = _public_job(job)
+            threading.Thread(target=_run_job, args=(job, out, size, seconds), daemon=True).start()
+        return JSONResponse(status_code=status, content=created, headers=headers)
+
+    @router.get("/videos")
+    async def videos_list(limit: Annotated[int, Query(ge=1, le=100)] = 20) -> Json:
+        return {"object": "list", "data": [_public_job(j) for j in list(jobs.values())[-limit:]], "has_more": False}
+
+    @router.get("/videos/{video_id}")
+    async def videos_get(video_id: str) -> Response:
+        job = jobs.get(video_id)
+        if job is None:
+            return mock_error(MockResponse(status_code=404), style="openai")
+        return JSONResponse(content=_public_job(job), headers=job["headers"])
+
+    @router.get("/videos/{video_id}/content")
+    async def videos_content(video_id: str) -> Response:
+        job = jobs.get(video_id)
+        if job is None:
+            return mock_error(MockResponse(status_code=404), style="openai")
+        if job["status"] != "completed" or not job["rel"]:
+            return mock_error(MockResponse(status_code=409, error={"message": "video is not ready"}), style="openai")
+        raw = media_read_bytes(mock.ensure_media_dir(), job["rel"])
+        return Response(
+            content=raw,
+            media_type=job["mime"],
+            headers={"X-Video-Duration-Ms": str(job["duration_ms"]), **job["headers"]},
         )
+
+    @router.delete("/videos/{video_id}")
+    async def videos_delete(video_id: str) -> Response:
+        job = jobs.pop(video_id, None)
+        if job is None:
+            return mock_error(MockResponse(status_code=404), style="openai")
+        job["cancel"] = True
+        if job["rel"]:
+            with suppress(OSError):
+                os.unlink(media_file_path(mock.ensure_media_dir(), job["rel"]))
+        return JSONResponse(content={"id": video_id, "object": "video.deleted", "deleted": True})
 
     return router

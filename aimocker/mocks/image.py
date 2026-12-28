@@ -115,6 +115,10 @@ def create_router(cfg: Settings) -> APIRouter:
         prompt = prompt_from(data)
         in_tokens = estimate_tokens(prompt)
         out = merge_output(cfg.image_config, data)
+        top_fmt = data.get("response_format")
+        if top_fmt is not None:
+            fmt = pick_format(top_fmt, {"b64_json": None, "url": None})
+            out = out.model_copy(update={"response_format": fmt})
         size = size_from_body(data)
         raw_n = data.get("n")
         try:

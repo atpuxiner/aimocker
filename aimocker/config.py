@@ -7,6 +7,8 @@
 @history
 """
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
 from typing import Annotated, Literal
@@ -20,41 +22,42 @@ DEFAULT_PORT = 8900
 DEFAULT_DATA_DIR = Path(platformdirs.user_data_dir("aimocker", appauthor=False))
 
 
-def data_dir() -> Path:
-    """当前数据目录：settings.data_dir 优先，否则平台默认目录。"""
-    if settings.data_dir:
-        return Path(settings.data_dir).expanduser().resolve()
+def data_dir(cfg: Settings | None = None) -> Path:
+    """当前数据目录：cfg.data_dir 优先，否则平台默认目录。"""
+    s = cfg or settings
+    if s.data_dir:
+        return Path(s.data_dir).expanduser().resolve()
     return DEFAULT_DATA_DIR
 
 
-def instance_dir(port: int | None = None) -> Path:
+def instance_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
     """端口子目录：<data_dir>/<port>。"""
-    return data_dir() / str(port or settings.port)
+    return data_dir(cfg) / str(port or (cfg or settings).port)
 
 
-def media_dir(port: int | None = None) -> Path:
-    return instance_dir(port) / "media"
+def media_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
+    return instance_dir(port, cfg) / "media"
 
 
-def ensure_media_dir(port: int | None = None) -> str:
+def ensure_media_dir(port: int | None = None, cfg: Settings | None = None) -> str:
     """确保媒体目录存在并返回其路径。"""
-    path = str(media_dir(port))
+    path = str(media_dir(port, cfg))
     os.makedirs(path, exist_ok=True)
     return path
 
 
-def log_dir(port: int | None = None) -> Path:
-    return instance_dir(port) / "logs"
+def log_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
+    return instance_dir(port, cfg) / "logs"
 
 
-def pid_file(port: int | None = None) -> Path:
+def pid_file(port: int | None = None, cfg: Settings | None = None) -> Path:
     """PID 与文件锁固定在默认根目录，保证管理命令总能定位实例。"""
-    return DEFAULT_DATA_DIR / str(port or settings.port) / "aimocker.pid"
+    return DEFAULT_DATA_DIR / str(port or (cfg or settings).port) / "aimocker.pid"
 
 
-def daemon_log_file(port: int | None = None) -> Path:
-    target_port = port or settings.port
-    return log_dir(target_port) / "aimocker.log"
+def daemon_log_file(port: int | None = None, cfg: Settings | None = None) -> Path:
+    target_port = port or (cfg or settings).port
+    return log_dir(target_port, cfg) / "aimocker.log"
 
 
 class TextConfig(BaseModel):
@@ -71,7 +74,7 @@ class ImageConfig(BaseModel):
     width: Annotated[int, Field(ge=1)] = 512
     height: Annotated[int, Field(ge=1)] = 512
     format: Literal["jpg", "jpeg", "png", "bmp", "tiff", "tif", "webp", "gif"] = "png"
-    response_format: Literal["b64_json", "url"] = "url"
+    response_format: Literal["b64_json", "url"] = "b64_json"
 
 
 class AudioConfig(BaseModel):
@@ -80,7 +83,7 @@ class AudioConfig(BaseModel):
     sample_rate: Annotated[int, Field(ge=1)] = 24000
     seconds: Annotated[float, Field(gt=0)] = 3.0
     format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
-    response_format: Literal["url", "bytes"] = "url"
+    response_format: Literal["url", "bytes"] = "bytes"
 
 
 class VideoConfig(BaseModel):
@@ -91,7 +94,6 @@ class VideoConfig(BaseModel):
     fps: Annotated[int, Field(ge=1)] = 12
     frames: Annotated[int, Field(ge=1)] = 36
     format: Literal["mp4", "webm", "mov"] = "mp4"
-    response_format: Literal["url", "bytes"] = "url"
 
 
 class Settings(BaseSettings):

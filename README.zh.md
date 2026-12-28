@@ -44,11 +44,12 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 | ---- | ----------------------------- | ---------------------------------------------------------------- |
 | 文本 | `POST /v1/chat/completions`   | OpenAI 风格，支持 `stream`                                       |
 | 文本 | `POST /v1/messages`           | Anthropic 风格，支持 `stream`                                    |
-| 图片 | `POST /v1/images/generations` | 生成 png/jpg/jpeg/bmp/tiff/tif/webp/gif，返回 `url` / `b64_json` |
-| 音频 | `POST /v1/audio/speech`       | 生成 mp3 / opus / aac / flac / wav / pcm，返回 `url` / `bytes`   |
-| 视频 | `POST /v1/videos/generations` | 同步生成 mp4 / webm / mov，返回 `url` / `bytes`                  |
+| 图片 | `POST /v1/images/generations` | 生成 png / jpg / jpeg / bmp / tiff / tif / webp / gif，默认返回 `b64_json`（可选 `url`） |
+| 音频 | `POST /v1/audio/speech`       | 生成 mp3 / opus / aac / flac / wav / pcm，默认返回音频字节（可选 `url`） |
+| 视频 | `POST /v1/videos`             | 创建异步视频任务（mp4 / webm / mov），通过 `GET /v1/videos/{id}/content` 下载 |
 
 - 模型：`model` 可传任意名称并原样回显；不传时使用 `mock-*` 默认名。
+- 视频任务流程：`POST /v1/videos` 返回含 `status`（`queued` / `in_progress` / `completed` / `failed`）与 `progress` 的任务对象；`GET /v1/videos/{id}` 查询、`GET /v1/videos` 列表、`DELETE /v1/videos/{id}` 删除。
 - 辅助路由：`GET /media/{name:path}`（媒体下载）、`GET /health`、`GET /docs`、`GET /openapi.json`；`--disable-docs` 或 `AIMOCKER_DISABLE_DOCS=1` 关闭文档。
 
 ## 输出配置
@@ -58,13 +59,13 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 | 接口 | 可用字段（默认值）                                                                                                  |
 | ---- | ------------------------------------------------------------------------------------------------------------------- |
 | 文本 | `chars`(300)、`lang`(`zh`/`en`，默认 `en`)、`sse_chunk_size`(6)                                                     |
-| 图片 | `width`(512)、`height`(512)、`format`(`png`)、`response_format`(`url`/`b64_json`，默认 `url`)                       |
-| 音频 | `sample_rate`(24000)、`seconds`(3.0)、`format`(`mp3`)、`response_format`(`url`/`bytes`，默认 `url`)                 |
-| 视频 | `width`(320)、`height`(240)、`fps`(12)、`frames`(36)、`format`(`mp4`)、`response_format`(`url`/`bytes`，默认 `url`) |
+| 图片 | `width`(512)、`height`(512)、`format`(`png`)、`response_format`(`b64_json`/`url`，默认 `b64_json`)                  |
+| 音频 | `sample_rate`(24000)、`seconds`(3.0)、`format`(`mp3`)、`response_format`(`bytes`/`url`，默认 `bytes`)             |
+| 视频 | `width`(320)、`height`(240)、`fps`(12)、`frames`(36)、`format`(`mp4`)                                             |
 
-- 优先级：请求体 `output_config` > 启动默认配置 > 内置默认值；标准字段 `n`（图片张数 1-10）、`size`（图片/视频 `WxH`）、`duration`（视频秒数）、`voice`（音频）可覆盖对应默认值。
+- 优先级：请求体 `output_config` > 启动默认配置 > 内置默认值；标准字段 `n`（图片张数 1-10）、`size`（图片/视频 `WxH`）、`seconds` / `duration`（视频时长）、`voice`（音频）可覆盖对应默认值；顶层 `response_format` 可覆盖图片的 `output_config.response_format`（`b64_json` / `url`）和音频的 `output_config.format`（`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`，也支持 `url` / `bytes` 设置 `response_format`）。
 - 启动默认配置：`start` / `restart` 传 `--text-config` / `--image-config` / `--audio-config` / `--video-config`（JSON 字符串），或设 `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`。例：`aimocker start --image-config '{"format": "webp", "width": 256}'`。
-- 图片、音频、视频默认落盘并返回 `url`（`b64_json` / `bytes` 模式直接返回内容）；音频响应含 `X-Audio-Duration-Ms`，视频响应含 `X-Video-Duration-Ms` 与 `duration_ms`。
+- 默认输出：图片直接返回 `b64_json`、音频直接返回音频字节、视频后台生成并通过 `GET /v1/videos/{id}/content` 下载；图片/音频设置 `output_config.response_format=url`（或顶层 `response_format=url`）可改为返回由 `/media` 提供的 JSON `url`。音频响应含 `X-Audio-Duration-Ms`，视频创建/下载响应含 `X-Video-Duration-Ms`。
 - 请求示例：`{"prompt": "一只猫", "output_config": {"format": "webp"}}`。
 
 ## 模拟响应（mock_response）
@@ -83,7 +84,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 }
 ```
 
-- `content`：模拟内容。文本接口原样填入 `choices[0].message.content` / `content[0].text`，对象/数组自动转 JSON 字符串；媒体接口支持 `data:<mime>;base64,<b64>` 落盘并返回可下载 url；`""` 表示空内容。
+- `content`：模拟内容。文本接口原样填入 `choices[0].message.content` / `content[0].text`（对象/数组自动转 JSON 字符串）；媒体接口支持 `data:<mime>;base64,<b64>`，按当前接口默认形式返回（图片 `b64_json`、音频字节、视频可下载文件），`url` 模式下落盘并返回 JSON `url`；`""` 表示空内容。
 - `status_code`：默认 `200`（范围 `100`–`599`）；非 2xx 按 OpenAI / Anthropic 协议包装错误体，并自动匹配官方错误类型与错误码。
 - `error`：错误详情对象，提供时走错误响应（状态码默认 `400`）；OpenAI 支持 `message` / `type` / `code` / `param`，Anthropic 支持 `message` / `type` / `code` / `request_id`（`code` 写入 `error.details.error_code`）。
 - `headers`：追加或覆盖响应头。
@@ -107,9 +108,9 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 每条日志带 `request_id`、`client_ip`；请求 ID 取自 `x-request-id` 或自动生成，并在响应头 `X-Request-Id` 返回。
 - 日志级别：`--log-level` 或 `AIMOCKER_LOG_LEVEL`。
 
-## License
+## 许可证
 
-This project is released under the MIT License (MIT). See [LICENSE](https://github.com/atpuxiner/aimocker/blob/main/LICENSE)
+本项目基于 MIT 许可证开源，详见 [LICENSE](https://github.com/atpuxiner/aimocker/blob/main/LICENSE)。
 
 ---
 

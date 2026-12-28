@@ -334,8 +334,10 @@ def mock_error(mock_resp: MockResponse, *, style: Literal["openai", "anthropic"]
 def merge_output(base: TConfig, data: Json) -> TConfig:
     """按 base 的字段平铺合并请求体 output_config，并校验。"""
     patch = data.get("output_config")
-    if not isinstance(patch, dict):
+    if patch is None:
         return base
+    if not isinstance(patch, dict):
+        raise HTTPException(status_code=400, detail="invalid output_config: expected object")
     keys = set(type(base).model_fields)
     try:
         return type(base).model_validate({**base.model_dump(), **{k: v for k, v in patch.items() if k in keys}})

@@ -44,11 +44,12 @@ aimocker status / stop / restart           # Manage background services (--port 
 | ----- | ----------------------------- | ---------------------------------------------------------------- |
 | Text  | `POST /v1/chat/completions`   | OpenAI style, supports `stream`                                  |
 | Text  | `POST /v1/messages`           | Anthropic style, supports `stream`                               |
-| Image | `POST /v1/images/generations` | Generates png/jpg/jpeg/bmp/tiff/tif/webp/gif, returns `url` / `b64_json` |
-| Audio | `POST /v1/audio/speech`       | Generates mp3 / opus / aac / flac / wav / pcm, returns `url` / `bytes`   |
-| Video | `POST /v1/videos/generations` | Synchronously generates mp4 / webm / mov, returns `url` / `bytes`        |
+| Image | `POST /v1/images/generations` | Generates png / jpg / jpeg / bmp / tiff / tif / webp / gif, returns `b64_json` (`url` optional) |
+| Audio | `POST /v1/audio/speech`       | Generates mp3 / opus / aac / flac / wav / pcm, returns audio bytes (`url` optional) |
+| Video | `POST /v1/videos`             | Creates an async video job (mp4 / webm / mov); download via `GET /v1/videos/{id}/content` |
 
 - Model: any `model` name is accepted and echoed back; omit it to use a `mock-*` default.
+- Video lifecycle: `POST /v1/videos` returns a job object with `status` (`queued` / `in_progress` / `completed` / `failed`) and `progress`; poll `GET /v1/videos/{id}`, list via `GET /v1/videos`, delete via `DELETE /v1/videos/{id}`.
 - Utility routes: `GET /media/{name:path}` (media download), `GET /health`, `GET /docs`, `GET /openapi.json`; disable docs with `--disable-docs` or `AIMOCKER_DISABLE_DOCS=1`.
 
 ## Output Config
@@ -58,13 +59,13 @@ aimocker status / stop / restart           # Manage background services (--port 
 | Endpoint | Available fields (defaults) |
 | -------- | --------------------------- |
 | Text  | `chars`(300), `lang`(`zh`/`en`, default `en`), `sse_chunk_size`(6) |
-| Image | `width`(512), `height`(512), `format`(`png`), `response_format`(`url`/`b64_json`, default `url`) |
-| Audio | `sample_rate`(24000), `seconds`(3.0), `format`(`mp3`), `response_format`(`url`/`bytes`, default `url`) |
-| Video | `width`(320), `height`(240), `fps`(12), `frames`(36), `format`(`mp4`), `response_format`(`url`/`bytes`, default `url`) |
+| Image | `width`(512), `height`(512), `format`(`png`), `response_format`(`b64_json`/`url`, default `b64_json`) |
+| Audio | `sample_rate`(24000), `seconds`(3.0), `format`(`mp3`), `response_format`(`bytes`/`url`, default `bytes`) |
+| Video | `width`(320), `height`(240), `fps`(12), `frames`(36), `format`(`mp4`) |
 
-- Priority: request `output_config` > startup defaults > built-in defaults; standard fields `n` (image count 1-10), `size` (`WxH` for image/video), `duration` (video seconds), `voice` (audio) override the matching defaults.
+- Priority: request `output_config` > startup defaults > built-in defaults; standard fields `n` (image count 1-10), `size` (`WxH` for image/video), `seconds` / `duration` (video duration), `voice` (audio) override the matching defaults; top-level `response_format` overrides `output_config.response_format` for image (`b64_json` / `url`) and `output_config.format` for audio (`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`, also `url` / `bytes` for `response_format`).
 - Startup defaults: pass `--text-config` / `--image-config` / `--audio-config` / `--video-config` (JSON strings) to `start` / `restart`, or set `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`. Example: `aimocker start --image-config '{"format": "webp", "width": 256}'`.
-- Image, audio and video are saved to disk and return `url` by default (`b64_json` / `bytes` return inline content); audio responses include `X-Audio-Duration-Ms`, video responses include `X-Video-Duration-Ms` and `duration_ms`.
+- Default output: image returns inline `b64_json`, audio returns audio bytes, and video is generated in the background and downloaded via `GET /v1/videos/{id}/content`; set `output_config.response_format=url` (or top-level `response_format=url`) for image/audio to get a JSON `url` served from `/media`. Audio responses include `X-Audio-Duration-Ms`, video creation/content responses include `X-Video-Duration-Ms`.
 - Example request: `{"prompt": "A cat", "output_config": {"format": "webp"}}`.
 
 ## Mock Response (`mock_response`)
@@ -83,7 +84,7 @@ Pass `mock_response` in the request body to mock the response content while keep
 }
 ```
 
-- `content`: mocked content. Text endpoints fill it into `choices[0].message.content` / `content[0].text`, objects/arrays are serialized to JSON strings; media endpoints accept `data:<mime>;base64,<b64>` to save and return a downloadable url; `""` means empty content.
+- `content`: mocked content. Text endpoints fill it into `choices[0].message.content` / `content[0].text` (objects/arrays serialized to JSON strings); media endpoints accept `data:<mime>;base64,<b64>` and return it in the endpoint's default form (inline `b64_json` for image, audio bytes for audio, a downloadable file for video), or save and return a `url` in `url` mode; `""` means empty content.
 - `status_code`: defaults to `200` (`100`–`599`); non-2xx wraps an OpenAI / Anthropic error body with the official default error type and code.
 - `error`: error details object, triggers an error response (status defaults to `400`); OpenAI supports `message` / `type` / `code` / `param`, Anthropic supports `message` / `type` / `code` / `request_id` (`code` goes to `error.details.error_code`).
 - `headers`: append or override response headers.

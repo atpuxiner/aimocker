@@ -19,10 +19,16 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
+
+from aimocker.app import create_app
+from aimocker.config import Settings, media_dir
+from aimocker.mocks.video import VideoMock, _GenerationCancelled
 
 TIMEOUT = 10
 IMAGE_FORMATS = {
@@ -53,7 +59,9 @@ ROUTES = {
     "/v1/messages",
     "/v1/images/generations",
     "/v1/audio/speech",
-    "/v1/videos/generations",
+    "/v1/videos",
+    "/v1/videos/{video_id}",
+    "/v1/videos/{video_id}/content",
     "/media/{name}",
     "/health",
 }
@@ -206,6 +214,9 @@ class Client:
     def get(self, path: str, *, auth: bool = True) -> Resp:
         return self.request("GET", path, auth=auth)
 
+    def delete(self, path: str, *, auth: bool = True) -> Resp:
+        return self.request("DELETE", path, auth=auth)
+
     def post(
         self, path: str, payload: dict | bytes, *, auth: bool = True, headers: dict[str, str] | None = None
     ) -> Resp:
@@ -231,6 +242,27 @@ def get_path(data: Any, path: str) -> Any:
     return cur
 
 
+def check_raw_media(r: Resp, spec: dict[str, Any]) -> None:
+    """校验直接返回的二进制媒体响应。"""
+    if "content_type" in spec:
+        check(spec["content_type"] in r.header("Content-Type"), f"Content-Type={r.header('Content-Type')!r} 异常")
+    _check_media_bytes(r.body, spec)
+
+
+def _check_media_bytes(raw: bytes, spec: dict[str, Any]) -> None:
+    if "magic" in spec:
+        check(raw.startswith(spec["magic"]), f"文件头异常：{raw[:16]!r}")
+    if "size" in spec:
+        with Image.open(io.BytesIO(raw)) as img:
+            check(img.size == spec["size"], f"尺寸 {img.size} != {spec['size']}")
+    if "min_len" in spec:
+        check(len(raw) >= spec["min_len"], f"内容过短：{len(raw)} < {spec['min_len']}")
+    if "len_eq" in spec:
+        check(len(raw) == spec["len_eq"], f"内容长度 {len(raw)} != {spec['len_eq']}")
+    if "check" in spec:
+        spec["check"](raw)
+
+
 def check_media(c: Client, r: Resp, spec: dict[str, Any]) -> None:
     """校验响应中的媒体 URL 或 b64_json 内容。"""
     data = r.json()
@@ -252,17 +284,7 @@ def check_media(c: Client, r: Resp, spec: dict[str, Any]) -> None:
         if "content_type" in spec:
             check(spec["content_type"] in m.header("Content-Type"), f"Content-Type={m.header('Content-Type')!r} 异常")
         raw = m.body
-    if "magic" in spec:
-        check(raw.startswith(spec["magic"]), f"文件头异常：{raw[:16]!r}")
-    if "size" in spec:
-        with Image.open(io.BytesIO(raw)) as img:
-            check(img.size == spec["size"], f"尺寸 {img.size} != {spec['size']}")
-    if "min_len" in spec:
-        check(len(raw) >= spec["min_len"], f"内容过短：{len(raw)} < {spec['min_len']}")
-    if "len_eq" in spec:
-        check(len(raw) == spec["len_eq"], f"内容长度 {len(raw)} != {spec['len_eq']}")
-    if "check" in spec:
-        spec["check"](raw)
+    _check_media_bytes(raw, spec)
 
 
 def run_case(c: Client, s: dict[str, Any], case: dict[str, Any]) -> str:
@@ -313,6 +335,8 @@ def run_case(c: Client, s: dict[str, Any], case: dict[str, Any]) -> str:
         )
     if "media" in case:
         check_media(c, r, case["media"])
+    if "raw_media" in case:
+        check_raw_media(r, case["raw_media"])
     detail = case.get("detail", "")
     if verify := case.get("verify"):
         detail = verify(c, r, s) or detail
@@ -354,7 +378,14 @@ def check_auth(c: Client, s: dict[str, Any]) -> str:
     )
     r = c.post("/v1/messages", payload, auth=False, headers={"x-api-key": c.api_key})
     check(r.status == 200 and c.get("/health").status == 200, "x-api-key 或 /health 认证异常")
-    return "401 双风格错误体 / Bearer / x-api-key"
+    start = time.monotonic()
+    r = c.post("/v1/chat/completions", {**payload, "mock_latency": 0.1}, auth=False)
+    elapsed = time.monotonic() - start
+    check(
+        r.status == 401 and elapsed >= 0.08 and r.header("X-Mock-Latency-Ms") == "100",
+        f"认证失败未应用 mock_latency：{r.status} {elapsed:.2f}s {r.header('X-Mock-Latency-Ms')!r}",
+    )
+    return "401 双风格错误体 / Bearer / x-api-key / mock_latency"
 
 
 def check_start_configs(c: Client, s: dict[str, Any]) -> str:
@@ -381,9 +412,7 @@ def check_start_configs(c: Client, s: dict[str, Any]) -> str:
         "--image-config",
         '{"width": 64, "height": 48, "format": "webp"}',
     ]
-    proc = subprocess.Popen(
-        cmd, env=env, **no_window_kwargs(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    )
+    proc = subprocess.Popen(cmd, env=env, **no_window_kwargs(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     try:
         sub = Client(f"http://127.0.0.1:{port}", "")
         if not wait_health(f"{sub.base_url}/health"):
@@ -391,16 +420,16 @@ def check_start_configs(c: Client, s: dict[str, Any]) -> str:
         r = sub.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         check(r.status == 200 and len(r.json()["choices"][0]["message"]["content"]) == 12, "--text-config 未生效")
         r = sub.post("/v1/images/generations", {"prompt": "cat"})
-        item = r.json()["data"][0]
-        check(item["url"].endswith(".webp") and sub.get(item["url"]).body.startswith(b"RIFF"), "--image-config 未生效")
+        with Image.open(io.BytesIO(base64.b64decode(r.json()["data"][0]["b64_json"]))) as img:
+            check(img.format == "WEBP" and img.size == (64, 48), "--image-config 未生效")
         r = sub.post("/v1/audio/speech", {"input": "hi"})
         check(
-            r.json()["url"].endswith(".wav") and r.header("X-Audio-Duration-Ms") == "500",
+            r.body.startswith(b"RIFF") and r.header("X-Audio-Duration-Ms") == "500",
             "AIMOCKER_AUDIO_CONFIG 未生效",
         )
-        r = sub.post("/v1/videos/generations", {"prompt": "go"})
+        r = sub.post("/v1/videos", {"prompt": "go"})
         check(
-            r.json()["data"][0]["duration_ms"] == 2000 and r.header("X-Video-Duration-Ms") == "2000",
+            r.json()["seconds"] == "2" and r.header("X-Video-Duration-Ms") == "2000",
             "AIMOCKER_VIDEO_CONFIG 未生效",
         )
     finally:
@@ -472,12 +501,9 @@ def _audio_format_cases() -> list[dict[str, Any]]:
         {
             "title": f"POST /v1/audio/speech — {fmt}",
             "url": "/v1/audio/speech",
-            "payload": {"input": "测试", "output_config": {"seconds": 0.2, "format": fmt}},
-            "expect": {
-                "headers": {"X-Audio-Duration-Ms": "200"},
-                "json": {"url": ends_with(f".{fmt}"), "duration_ms": 200},
-            },
-            "media": {
+            "payload": {"input": "测试", "response_format": fmt, "output_config": {"seconds": 0.2}},
+            "expect": {"headers": {"X-Audio-Duration-Ms": "200"}},
+            "raw_media": {
                 "content_type": media_type,
                 "min_len": 100,
                 **({"check": lambda raw: check(raw.startswith(b"RIFF"), "WAV 头异常")} if fmt == "wav" else {}),
@@ -488,25 +514,72 @@ def _audio_format_cases() -> list[dict[str, Any]]:
     ]
 
 
+def check_video_job(
+    c: Client,
+    payload: dict[str, Any],
+    *,
+    seconds: str,
+    size: str = "320x240",
+    media_type: str = "video/mp4",
+    magic: bytes | tuple[bytes, ...] = b"ftyp",
+    duration_ms: str = "3000",
+    status_code: int = 200,
+    download: bool = True,
+    expect_content: bytes | None = None,
+) -> str:
+    """创建视频任务、轮询完成、下载内容并校验。"""
+    r = c.post("/v1/videos", payload)
+    check(
+        r.status == status_code and r.header("X-Video-Duration-Ms") == duration_ms,
+        f"创建任务异常：{r.status} {r.text()[:200]}",
+    )
+    job = r.json()
+    check(job["object"] == "video" and job["status"] in ("queued", "in_progress", "completed"), f"任务对象异常：{job}")
+    check(job["seconds"] == seconds and job["size"] == size, f"视频规格异常：{job['seconds']} {job['size']}")
+    vid = job["id"]
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        g = c.get(f"/v1/videos/{vid}")
+        check(g.status == 200, f"查询任务失败：{g.status}")
+        cur = g.json()
+        check(cur["object"] == "video" and cur["id"] == vid, f"任务结构异常：{cur}")
+        if cur["status"] in ("completed", "failed"):
+            break
+        time.sleep(0.05)
+    check(cur["status"] == "completed" and cur["progress"] == 100 and cur["error"] is None, f"任务未完成：{cur}")
+    check(c.get("/v1/videos").json()["object"] == "list", "任务列表异常")
+    if not download and expect_content is None:
+        return f"{size} / {seconds}s / {cur['status']}"
+    m = c.get(f"/v1/videos/{vid}/content")
+    check(m.status == 200 and media_type in m.header("Content-Type"), f"视频下载异常：{m.status}")
+    check(m.header("X-Video-Duration-Ms") == duration_ms, f"下载响应头异常：{m.header('X-Video-Duration-Ms')}")
+    if expect_content is not None:
+        check(m.body == expect_content, f"模拟内容异常：{m.body[:100]!r}")
+    else:
+        in_body(magic)(m.body)
+    d = c.delete(f"/v1/videos/{vid}")
+    check(
+        d.status == 200 and d.json() == {"id": vid, "object": "video.deleted", "deleted": True},
+        f"删除任务异常：{d.status} {d.text()[:120]}",
+    )
+    check(c.get(f"/v1/videos/{vid}").status == 404, "删除后仍可查询")
+    return f"{size} / {seconds}s / {media_type}"
+
+
 def _video_format_cases() -> list[dict[str, Any]]:
     return [
         {
-            "title": f"POST /v1/videos/generations — {fmt}",
-            "url": "/v1/videos/generations",
-            "payload": {
-                "prompt": "推进",
-                "output_config": {"width": 64, "height": 48, "fps": 10, "frames": 2, "format": fmt},
-            },
-            "expect": {
-                "headers": {"X-Video-Duration-Ms": "200"},
-                "json": {
-                    "data.0.url": ends_with(f".{fmt}"),
-                    "data.0.duration_ms": 200,
-                    "usage.input_tokens": lambda v: v > 0,
-                },
-            },
-            "media": {"content_type": media_type, "check": in_body(magic)},
-            "detail": f"{media_type} / 0.2s",
+            "title": f"POST /v1/videos — {fmt}",
+            "url": "/v1/videos",
+            "run": lambda c, s, fmt=fmt, media_type=media_type, magic=magic: check_video_job(
+                c,
+                {"prompt": "推进", "output_config": {"width": 64, "height": 48, "fps": 10, "frames": 2, "format": fmt}},
+                seconds="0.2",
+                size="64x48",
+                media_type=media_type,
+                magic=magic,
+                duration_ms="200",
+            ),
         }
         for fmt, (media_type, magic) in VIDEO_FORMATS.items()
     ]
@@ -631,28 +704,22 @@ CASES: list[dict[str, Any]] = [
         "title": "默认参数 — 图片 512x512(png)",
         "url": "/v1/images/generations",
         "payload": {"prompt": "一只猫"},
-        "expect": {"json": {"data.0.url": ends_with(".png")}},
-        "media": {"content_type": "image/png", "size": (512, 512)},
-        "detail": "512x512 png",
+        "expect": {"json": {"data.0.b64_json": PRESENT}},
+        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
+        "detail": "512x512 png b64_json",
     },
     {
         "title": "默认参数 — 音频 3s(mp3)",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试"},
-        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
-        "media": {"content_type": "audio/mpeg", "min_len": 100},
-        "detail": "3s mp3",
+        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}},
+        "raw_media": {"content_type": "audio/mpeg", "min_len": 100},
+        "detail": "3s mp3 bytes",
     },
     {
         "title": "默认参数 — 视频 3s(mp4)",
-        "url": "/v1/videos/generations",
-        "payload": {"prompt": "一只猫"},
-        "expect": {
-            "headers": {"X-Video-Duration-Ms": "3000"},
-            "json": {"data.0.duration_ms": 3000, "data.0.url": ends_with(".mp4")},
-        },
-        "media": {"content_type": "video/mp4", "check": in_body(b"ftyp")},
-        "detail": "3s mp4",
+        "url": "/v1/videos",
+        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="3", duration_ms="3000"),
     },
     # --- output_config 请求级覆盖 ---
     {
@@ -686,8 +753,8 @@ CASES: list[dict[str, Any]] = [
         "title": "output_config — 音频采样率/时长/格式",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试", "output_config": {"sample_rate": 16000, "seconds": 0.5, "format": "wav"}},
-        "expect": {"headers": {"X-Audio-Duration-Ms": "500"}, "json": {"url": ends_with(".wav")}},
-        "media": {
+        "expect": {"headers": {"X-Audio-Duration-Ms": "500"}},
+        "raw_media": {
             "content_type": "audio/wav",
             "check": lambda raw: check(
                 raw.startswith(b"RIFF") and int.from_bytes(raw[24:28], "little") == 16000, "WAV 头或采样率异常"
@@ -696,30 +763,27 @@ CASES: list[dict[str, Any]] = [
         "detail": "16000Hz",
     },
     {
-        "title": "output_config — 音频 bytes 模式",
+        "title": "output_config — 音频 url 模式",
         "url": "/v1/audio/speech",
-        "payload": {"input": "测试", "output_config": {"response_format": "bytes"}},
-        "expect": {"body_prefix": (b"ID3", b"\xff\xfb")},
+        "payload": {"input": "测试", "output_config": {"response_format": "url"}},
+        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "media": {"content_type": "audio/mpeg", "min_len": 100},
     },
     {
         "title": "output_config — 视频 webm / 1s",
-        "url": "/v1/videos/generations",
-        "payload": {
-            "prompt": "推进",
-            "output_config": {"width": 80, "height": 60, "fps": 10, "frames": 10, "format": "webm"},
-        },
-        "expect": {"json": {"data.0.duration_ms": 1000, "data.0.url": ends_with(".webm")}},
-    },
-    {
-        "title": "output_config — 视频 bytes 模式",
-        "url": "/v1/videos/generations",
-        "payload": {
-            "prompt": "推进",
-            "output_config": {"width": 64, "height": 48, "fps": 10, "frames": 2, "response_format": "bytes"},
-        },
-        "verify": lambda c, r, s: (
-            check(r.header("X-Video-Duration-Ms") == "200" and b"ftyp" in r.body[:64], "视频 bytes 模式异常")
-            or "200ms / ftyp"
+        "url": "/v1/videos",
+        "run": lambda c, s: check_video_job(
+            c,
+            {
+                "prompt": "推进",
+                "seconds": "1",
+                "output_config": {"width": 80, "height": 60, "fps": 10, "frames": 10, "format": "webm"},
+            },
+            seconds="1",
+            size="80x60",
+            media_type="video/webm",
+            magic=b"\x1a\x45\xdf\xa3",
+            duration_ms="1000",
         ),
     },
     {
@@ -829,9 +893,9 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/images/generations — 默认 png",
         "url": "/v1/images/generations",
         "payload": {"prompt": "一只猫"},
-        "expect": {"json": {"data.0.url": ends_with(".png")}},
-        "media": {"content_type": "image/png", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
-        "detail": "default=png",
+        "expect": {"json": {"data.0.b64_json": PRESENT}},
+        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
+        "detail": "default=png b64_json",
     },
     *_image_format_cases(),
     {
@@ -852,6 +916,17 @@ CASES: list[dict[str, Any]] = [
         },
         "detail": "2 × 64x48 gif",
     },
+    {
+        "title": "POST /v1/images/generations — 顶层 response_format 覆盖",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "一只猫",
+            "response_format": "url",
+            "output_config": {"format": "webp", "response_format": "b64_json"},
+        },
+        "expect": {"json": {"data.0.url": ends_with(".webp")}},
+        "media": {"content_type": "image/webp", "magic": IMAGE_FORMATS["webp"][1], "size": (512, 512)},
+    },
     # --- 媒体下载与路径穿越 ---
     {
         "title": "GET /media 不存在",
@@ -864,16 +939,17 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/audio/speech — 默认 mp3",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试"},
-        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
-        "media": {"content_type": "audio/mpeg", "min_len": 100},
-        "detail": "default=mp3",
+        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "body_prefix": (b"ID3", b"\xff\xfb")},
+        "raw_media": {"content_type": "audio/mpeg", "min_len": 100},
+        "detail": "default=mp3 bytes",
     },
     *_audio_format_cases(),
     {
-        "title": "POST /v1/audio/speech — bytes 模式",
+        "title": "POST /v1/audio/speech — url 模式",
         "url": "/v1/audio/speech",
-        "payload": {"input": "测试", "output_config": {"response_format": "bytes"}},
-        "expect": {"body_prefix": (b"ID3", b"\xff\xfb")},
+        "payload": {"input": "测试", "output_config": {"response_format": "url"}},
+        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "media": {"content_type": "audio/mpeg", "min_len": 100},
     },
     *[
         {
@@ -883,7 +959,7 @@ CASES: list[dict[str, Any]] = [
             "expect": {"headers": {"X-Audio-Duration-Ms": str(int(seconds * 1000))}},
             **(
                 {
-                    "media": {"content_type": "audio/pcm", "len_eq": int(seconds * 24000 * 2)},
+                    "raw_media": {"content_type": "audio/pcm", "len_eq": int(seconds * 24000 * 2)},
                     "detail": f"{seconds}s / {int(seconds * 24000 * 2)}B",
                 }
                 if fmt == "pcm"
@@ -894,22 +970,22 @@ CASES: list[dict[str, Any]] = [
     ],
     # --- 视频接口 ---
     {
-        "title": "POST /v1/videos/generations — 默认 mp4",
-        "url": "/v1/videos/generations",
-        "payload": {"prompt": "一只猫"},
-        "expect": {
-            "headers": {"X-Video-Duration-Ms": "3000"},
-            "json": {"data.0.duration_ms": 3000, "data.0.url": ends_with(".mp4")},
-        },
-        "media": {"content_type": "video/mp4", "check": in_body(b"ftyp")},
-        "detail": "default=mp4 / 3s",
+        "title": "POST /v1/videos — 默认 mp4",
+        "url": "/v1/videos",
+        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="3", duration_ms="3000"),
     },
     *_video_format_cases(),
     {
-        "title": "POST /v1/videos/generations — size/duration/format 覆盖",
-        "url": "/v1/videos/generations",
-        "payload": {"prompt": "推进", "size": "64x48", "duration": 0.2, "output_config": {"format": "mov"}},
-        "expect": {"json": {"data.0.url": ends_with(".mov"), "data.0.duration_ms": 200}},
+        "title": "POST /v1/videos — size/seconds/format 覆盖",
+        "url": "/v1/videos",
+        "run": lambda c, s: check_video_job(
+            c,
+            {"prompt": "推进", "size": "64x48", "seconds": "0.2", "output_config": {"format": "mov"}},
+            seconds="0.2",
+            size="64x48",
+            media_type="video/quicktime",
+            duration_ms="200",
+        ),
     },
     # --- 非法请求 ---
     {
@@ -922,8 +998,8 @@ CASES: list[dict[str, Any]] = [
     {
         "title": "非法音频格式 — 400",
         "url": "/v1/audio/speech",
-        "payload": {"input": "测试", "output_config": {"format": "xyz"}},
-        "expect": {"status": 400, "body_contains": "invalid output_config"},
+        "payload": {"input": "测试", "response_format": "xyz"},
+        "expect": {"status": 400, "body_contains": "unsupported format"},
     },
     *[
         {"title": f"非法字段 — {path} {payload}", "url": path, "payload": payload, "expect": {"status": 400}}
@@ -931,8 +1007,10 @@ CASES: list[dict[str, Any]] = [
             ("/v1/images/generations", {"prompt": "猫", "size": "bad"}),
             ("/v1/images/generations", {"prompt": "猫", "n": 0}),
             ("/v1/images/generations", {"prompt": "猫", "n": 11}),
-            ("/v1/videos/generations", {"prompt": "推进", "duration": -1}),
-            ("/v1/videos/generations", {"prompt": "推进", "size": "bad"}),
+            ("/v1/images/generations", {"prompt": "猫", "output_config": "bad"}),
+            ("/v1/images/generations", {"prompt": "猫", "response_format": "xyz"}),
+            ("/v1/videos", {"prompt": "推进", "seconds": -1}),
+            ("/v1/videos", {"prompt": "推进", "size": "bad"}),
         )
     ],
     {"title": "错误请求方法 — 405", "url": "/v1/chat/completions", "method": "GET", "expect": {"status": 405}},
@@ -1033,7 +1111,11 @@ CASES: list[dict[str, Any]] = [
     {
         "title": "mock_response — 图片 url",
         "url": "/v1/images/generations",
-        "payload": {"prompt": "猫", "mock_response": {"content": "https://example.com/a.png"}},
+        "payload": {
+            "prompt": "猫",
+            "output_config": {"response_format": "url"},
+            "mock_response": {"content": "https://example.com/a.png"},
+        },
         "expect": {"json": {"data.0.url": "https://example.com/a.png"}},
     },
     {
@@ -1041,6 +1123,7 @@ CASES: list[dict[str, Any]] = [
         "url": "/v1/images/generations",
         "payload": {
             "prompt": "猫",
+            "output_config": {"response_format": "url"},
             "mock_response": {
                 "content": "data:image/png;base64,"
                 + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode("ascii")
@@ -1049,16 +1132,38 @@ CASES: list[dict[str, Any]] = [
         "media": {"content_type": "image/png", "magic": b"\x89PNG"},
     },
     {
+        "title": "mock_response — 图片 b64_json data URI",
+        "url": "/v1/images/generations",
+        "payload": {
+            "prompt": "猫",
+            "mock_response": {
+                "content": "data:image/png;base64,"
+                + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode("ascii")
+            },
+        },
+        "media": {"path": "data.0.b64_json", "magic": b"\x89PNG"},
+    },
+    {
         "title": "mock_response — 音频 url",
         "url": "/v1/audio/speech",
-        "payload": {"input": "测试", "mock_response": {"content": "https://example.com/a.mp3"}},
+        "payload": {
+            "input": "测试",
+            "output_config": {"response_format": "url"},
+            "mock_response": {"content": "https://example.com/a.mp3"},
+        },
         "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": "https://example.com/a.mp3"}},
     },
     {
-        "title": "mock_response — 视频 url 与自定义状态码",
-        "url": "/v1/videos/generations",
-        "payload": {"prompt": "推进", "mock_response": {"content": "https://example.com/a.mp4", "status_code": 201}},
-        "expect": {"status": 201, "json": {"data.0.url": "https://example.com/a.mp4"}},
+        "title": "mock_response — 视频内容与自定义状态码",
+        "url": "/v1/videos",
+        "run": lambda c, s: check_video_job(
+            c,
+            {"prompt": "推进", "mock_response": {"content": "https://example.com/a.mp4", "status_code": 201}},
+            seconds="3",
+            status_code=201,
+            download=False,
+            expect_content=b"https://example.com/a.mp4",
+        ),
     },
     {
         "title": "mock_response — 音频模拟错误",
@@ -1166,3 +1271,42 @@ def test_no_docs(no_docs_client: Client) -> None:
     for path in ("/openapi.json", "/docs"):
         r = no_docs_client.get(path)
         check(r.status == 404, f"{path} 应 404，实际 {r.status}")
+
+
+def test_custom_settings_media_isolation(tmp_path: Path) -> None:
+    """create_app(cfg) 生成的媒体应从同一 cfg 的 /media 路由下载。"""
+    cfg = Settings(data_dir=str(tmp_path / "custom"), port=18998)
+    with TestClient(create_app(cfg)) as client:
+        r = client.post("/v1/images/generations", json={"prompt": "cat", "response_format": "url"})
+        check(r.status_code == 200, f"图片请求异常：{r.status_code} {r.text[:200]}")
+        url = r.json()["data"][0]["url"]
+        check("/media/" in url, f"媒体链接异常：{url}")
+        m = client.get(url)
+        check(m.status_code == 200 and m.content.startswith(b"\x89PNG"), "自定义 data_dir 下 /media 下载失败")
+    check((tmp_path / "custom" / "18998" / "media").is_dir(), "未使用自定义媒体目录")
+
+
+def test_video_generation_cancel_cleans_file(tmp_path: Path) -> None:
+    """视频生成被取消时应中止并清理已落盘文件。"""
+    cfg = Settings(data_dir=str(tmp_path / "vid"), port=18997)
+    mock = VideoMock(cfg)
+    paths: list[str] = []
+    with pytest.raises(_GenerationCancelled):
+        mock.generate(on_path=paths.append, cancelled=lambda: True)
+    check(len(paths) == 1, "未回调媒体路径")
+    check(not (media_dir(cfg=cfg) / paths[0]).exists(), "取消后媒体文件未清理")
+
+
+def test_non_ascii_api_key(tmp_path: Path) -> None:
+    """非 ASCII API Key 不应触发 compare_digest TypeError。"""
+    cfg = Settings(data_dir=str(tmp_path / "key"), port=18996, api_key="密钥")
+    with TestClient(create_app(cfg)) as client:
+        headers = {b"authorization": b"Bearer " + "密钥".encode()}
+        r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}, headers=headers)
+        check(r.status_code == 200, f"非 ASCII Key 认证失败：{r.status_code}")
+        r = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}]},
+            headers={b"authorization": b"Bearer wrong"},
+        )
+        check(r.status_code == 401, f"错误 Key 应为 401，实际 {r.status_code}")

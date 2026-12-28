@@ -31,7 +31,7 @@ class BaseMock[T](ABC):
 
     def ensure_media_dir(self) -> str:
         """确保媒体目录存在。"""
-        return ensure_media_dir()
+        return ensure_media_dir(cfg=self.cfg)
 
     @abstractmethod
     def generate(self) -> T:

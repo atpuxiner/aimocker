@@ -41,6 +41,14 @@ def _unauthorized(path: str) -> JSONResponse:
     )
 
 
+def _token_bytes(value: str) -> bytes:
+    """还原请求头原始字节，非 Latin-1 时按 UTF-8 处理，保证 compare_digest 可用。"""
+    try:
+        return value.encode("latin-1")
+    except UnicodeEncodeError:
+        return value.encode("utf-8")
+
+
 def create_app(cfg: Settings | None = None) -> FastAPI:
     """创建应用实例。"""
     cfg = cfg or settings
@@ -61,7 +69,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             authorization = request.headers.get("authorization", "")
             bearer = authorization[7:] if authorization[:7].lower() == "bearer " else ""
             x_api_key = request.headers.get("x-api-key", "")
-            if not any(hmac.compare_digest(token, cfg.api_key) for token in (bearer, x_api_key)):
+            expected = _token_bytes(cfg.api_key)
+            if not any(hmac.compare_digest(_token_bytes(token), expected) for token in (bearer, x_api_key)):
                 logger.warning("unauthorized request %s", request.url.path)
                 return _unauthorized(request.url.path)
         return await call_next(request)
@@ -95,7 +104,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def mock_latency(request: Request, call_next):
-        """mock_latency 扩展字段：模拟延迟（秒），对全部接口生效。"""
+        """mock_latency 扩展字段：模拟延迟（秒），对携带该字段的写请求生效。"""
         raw = None
         if request.method in ("POST", "PUT", "PATCH"):
             body = await request.body()
@@ -120,7 +129,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.get("/media/{name:path}")
     async def media(name: str) -> Response:
-        root = media_dir().resolve()
+        root = media_dir(cfg=cfg).resolve()
         fp = (root / name).resolve()
         if not fp.is_relative_to(root) or not fp.is_file():
             return JSONResponse({"error": "not found"}, status_code=404)

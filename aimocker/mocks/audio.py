@@ -122,6 +122,16 @@ def create_router(cfg: Settings) -> APIRouter:
         if error is not None:
             return error
         out = merge_output(cfg.audio_config, data)
+        top_fmt = data.get("response_format")
+        if top_fmt is not None:
+            fmt = str(top_fmt).lower()
+            if fmt in AUDIO_FORMATS:
+                out = out.model_copy(update={"format": fmt})
+            elif fmt in ("url", "bytes"):
+                out = out.model_copy(update={"response_format": fmt})
+            else:
+                supported = ", ".join((*AUDIO_FORMATS, "url", "bytes"))
+                raise HTTPException(status_code=400, detail=f"unsupported format: {fmt}, supported: {supported}")
         duration_ms = round(out.seconds * 1000)
         headers = mock.mock_headers(mock_resp, {"X-Audio-Duration-Ms": str(duration_ms)})
         status = mock.mock_status(mock_resp)
