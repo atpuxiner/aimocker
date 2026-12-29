@@ -98,6 +98,12 @@ setup(
     long_description_content_type="text/markdown",
     author="axiner",
     author_email="atpuxiner@163.com",
+    url="https://github.com/atpuxiner/aimocker",
+    project_urls={
+        "Homepage": "https://github.com/atpuxiner/aimocker",
+        "Source": "https://github.com/atpuxiner/aimocker",
+        "Issues": "https://github.com/atpuxiner/aimocker/issues",
+    },
     license="MIT",
     license_files=["LICENSE"],
     packages=find_packages(include=[pkg_name, f"{pkg_name}.*"]),

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import io
-import math
 import subprocess
-import sys
 import wave
-from array import array
 from typing import TYPE_CHECKING
 
 import imageio_ffmpeg
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -56,24 +54,22 @@ class AudioMock(BaseMock[tuple[bytes, str, int]]):
         root = notes[sum(voice.encode("utf-8")) % len(notes)]
         offsets = ((0.0, root), (0.16, root * 1.25))
         fade = min(0.05, seconds / 2)
-        samples = array("h")
-        for i in range(frames):
-            t = i / rate
-            val = 0.0
-            for start, freq in offsets:
-                dt = t - start
-                if dt < 0:
-                    continue
-                env = (1 - math.exp(-dt / 0.008)) * math.exp(-dt / 0.42)
-                val += env * (
-                    math.sin(2 * math.pi * freq * dt)
-                    + 0.3 * math.sin(4 * math.pi * freq * dt)
-                    + 0.1 * math.sin(6 * math.pi * freq * dt)
-                )
-            tail = min(1.0, (seconds - t) / fade) if fade > 0 else 1.0
-            samples.append(int(6500 * val * tail))
-        if sys.byteorder != "little":
-            samples.byteswap()
+        t = np.arange(frames, dtype=np.float64) / rate
+        val = np.zeros(frames, dtype=np.float64)
+        for start, freq in offsets:
+            dt = t - start
+            active = dt >= 0
+            if not active.any():
+                continue
+            dt = dt[active]
+            env = (1 - np.exp(-dt / 0.008)) * np.exp(-dt / 0.42)
+            val[active] += env * (
+                np.sin(2 * np.pi * freq * dt)
+                + 0.3 * np.sin(4 * np.pi * freq * dt)
+                + 0.1 * np.sin(6 * np.pi * freq * dt)
+            )
+        tail = np.minimum(1.0, (seconds - t) / fade) if fade > 0 else np.ones(frames)
+        samples = np.trunc(6500 * val * tail).astype("<i2")
         return samples.tobytes()
 
     @staticmethod

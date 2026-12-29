@@ -5,6 +5,7 @@
 - feat: 规范变量说明
 - feat: 接口对齐 OpenAI
 - docs: 优化关键词
+- perf: 优化代码与文档
 
 ## v0.1.3
 - docs: 补充文档
