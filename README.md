@@ -120,4 +120,4 @@ Enjoy open source, and thanks for the support.
 
 If this project helps you, Buy Me a Coffee :)
 
-![](https://raw.githubusercontent.com/atpuxiner/aimocker/main/BuyMeaCoffee.jpg)
+![](https://cdn.jsdelivr.net/gh/atpuxiner/aimocker@main/BuyMeaCoffee.jpg)

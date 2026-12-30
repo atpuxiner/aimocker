@@ -120,4 +120,4 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 如果本项目对您有用，Buy Me a Coffee :)
 
-![](https://raw.githubusercontent.com/atpuxiner/aimocker/main/BuyMeaCoffee.jpg)
+![](https://cdn.jsdelivr.net/gh/atpuxiner/aimocker@main/BuyMeaCoffee.jpg)
