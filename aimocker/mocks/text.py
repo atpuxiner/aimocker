@@ -140,7 +140,7 @@ EN_NOUNS = words(
     "rabbit deer moose elk bison camel llama donkey mule "
     "goat sheep lamb piglet calf pony stallion kitten puppy "
     "ant beetle cricket grasshopper dragonfly ladybug snail worm laptop "
-    "scanner modem firewall cluster dataset parameter tensor embedding latency "
+    "scanner modem firewall cluster dataset parameter tensor embedding overhead "
     "throughput cache buffer thread snapshot benchmark codebase repository commit "
     "deployment release rollback patch binary compiler runtime framework module "
     "plugin template viewport bandwidth architect plumber electrician carpenter mason "

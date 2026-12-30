@@ -83,10 +83,10 @@ _ENDPOINTS_HELP = (
     '  Example  {"messages": [...], "mock_response": {"content": "{\\"ok\\": true}"}}\n'
     "\n"
     "\b\n"
-    "mock_latency (mocked latency, extension field):\n"
-    "  flat in request body: mock_latency=seconds (0-300, number), applies to all POST endpoints (including auth failure and mocked errors)\n"
-    "  Response header X-Mock-Latency-Ms returns the milliseconds; invalid values return 400; works with mock_response\n"
-    '  Example  {"messages": [...], "mock_latency": 0.5}\n'
+    "mock_delay (mocked delay, extension field):\n"
+    "  flat in request body: mock_delay=seconds (0-300, number), applies to all POST endpoints (including auth failure and mocked errors)\n"
+    "  Response header X-Mock-Delay-Ms returns the milliseconds; invalid values return 400; works with mock_response\n"
+    '  Example  {"messages": [...], "mock_delay": 0.5}\n'
     "\n"
     "\b\n"
     "Multiple instances (different ports run simultaneously):\n"

@@ -1,5 +1,8 @@
 # history
 
+## v0.1.5
+- refactor: 模拟延迟字段更名
+
 ## v0.1.4
 - feat: 统一默认模型名
 - feat: 规范变量说明

@@ -9,7 +9,7 @@
 
 from typing import Any
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 __all__ = ["__version__", "Settings", "settings", "ensure_media_dir", "create_app"]
 

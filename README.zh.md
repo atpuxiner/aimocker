@@ -91,16 +91,16 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 `mock_response` 是 aimocker 扩展字段；API Key 认证仍先执行，Key 不匹配返回 401。
 
-## 模拟延迟（mock_latency）
+## 模拟延迟（mock_delay）
 
-请求体可传 `mock_latency`（`0`–`300` 秒，数字）模拟延迟，可与 `mock_response` 同用：
+请求体可传 `mock_delay`（`0`–`300` 秒，数字）模拟延迟，可与 `mock_response` 同用：
 
 ```json
-{ "messages": [{ "role": "user", "content": "hello" }], "mock_latency": 0.5 }
+{ "messages": [{ "role": "user", "content": "hello" }], "mock_delay": 0.5 }
 ```
 
 - 对携带该字段的 POST 请求生效（含认证失败与模拟错误），异步等待不阻塞其他请求。
-- 响应头 `X-Mock-Latency-Ms` 返回设定毫秒数；非法值（负数、非数字、超过 300）返回 `400`。
+- 响应头 `X-Mock-Delay-Ms` 返回设定毫秒数；非法值（负数、非数字、超过 300）返回 `400`。
 
 ## 日志
 

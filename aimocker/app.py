@@ -103,8 +103,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             client_ip_var.reset(ct)
 
     @app.middleware("http")
-    async def mock_latency(request: Request, call_next):
-        """mock_latency 扩展字段：模拟延迟（秒），对携带该字段的写请求生效。"""
+    async def mock_delay(request: Request, call_next):
+        """mock_delay 扩展字段：模拟延迟（秒），对携带该字段的写请求生效。"""
         raw = None
         if request.method in ("POST", "PUT", "PATCH"):
             body = await request.body()
@@ -114,14 +114,14 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 except ValueError:
                     data = None
                 if isinstance(data, dict):
-                    raw = data.get("mock_latency")
+                    raw = data.get("mock_delay")
         if raw is None:
             return await call_next(request)
         if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or not 0 <= raw <= 300:
-            return JSONResponse({"detail": f"invalid mock_latency: {raw}"}, status_code=400)
+            return JSONResponse({"detail": f"invalid mock_delay: {raw}"}, status_code=400)
         await asyncio.sleep(raw)
         response = await call_next(request)
-        response.headers.setdefault("X-Mock-Latency-Ms", str(round(raw * 1000)))
+        response.headers.setdefault("X-Mock-Delay-Ms", str(round(raw * 1000)))
         return response
 
     for builder in MODEL_BUILDERS.values():
