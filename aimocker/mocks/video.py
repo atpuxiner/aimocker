@@ -18,9 +18,9 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image, ImageDraw
 from uuid_utils import uuid7
 
+from aimocker.cache import MediaCache, cache_key
 from aimocker.mocks.base import BaseMock, MOCK_LABEL, label_font
 from aimocker.utils import (
-    PALETTE,
     Json,
     MockResponse,
     estimate_tokens,
@@ -32,6 +32,7 @@ from aimocker.utils import (
     mock_text,
     no_window_kwargs,
     prompt_from,
+    random_color,
     read_body,
     size_from_body,
 )
@@ -79,6 +80,10 @@ VIDEO_FORMATS: dict[str, tuple[str, tuple[str, ...]]] = {
 class VideoMock(BaseMock[tuple[str, int]]):
     """视频生成器。"""
 
+    def __init__(self, cfg: Settings) -> None:
+        super().__init__(cfg)
+        self.cache = MediaCache()
+
     def generate(
         self,
         *,
@@ -100,6 +105,11 @@ class VideoMock(BaseMock[tuple[str, int]]):
         path = media_file_path(self.ensure_media_dir(), rel)
         if on_path is not None:
             on_path(rel)
+        if cancelled is not None and cancelled():
+            raise _GenerationCancelled
+        key = cache_key(fmt, w, h, frames, f"{out_fps:.6f}")
+        if self.cache.get_file("video", key, fmt, path):
+            return rel, round(duration * 1000)
         cmd = [
             imageio_ffmpeg.get_ffmpeg_exe(),
             "-hide_banner",
@@ -134,7 +144,7 @@ class VideoMock(BaseMock[tuple[str, int]]):
         patch = Image.new("RGB", (box_w, box_h), (255, 255, 255))
         ImageDraw.Draw(patch).text((8 - bbox[0], 6 - bbox[1]), MOCK_LABEL, font=font, fill=(0, 0, 0))
         patch_bgr = np.asarray(patch)[:, :, ::-1].copy()
-        base = np.array(random.choice(PALETTE), dtype=np.int16)
+        base = np.array(random_color(), dtype=np.int16)
         dx = random.randint(-40, 40)
         aborted = False
         try:
@@ -163,6 +173,7 @@ class VideoMock(BaseMock[tuple[str, int]]):
             if aborted:
                 with suppress(OSError):
                     os.unlink(path)
+        self.cache.put_file("video", key, fmt, path)
         return rel, round(duration * 1000)
 
 

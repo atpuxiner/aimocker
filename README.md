@@ -25,7 +25,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 
 - Auth: no API key by default; with `--api-key` / `AIMOCKER_API_KEY`, `/v1/*` requires `Authorization: Bearer <key>` (`/v1/messages` also accepts `x-api-key`), otherwise 401.
 - `start` / `restart` forward aimocker and uvicorn options; `python -m aimocker start` and `uvicorn aimocker.app:app` also work.
-- Data dir: defaults to the platform user data directory, with PID, logs and media separated per port; override with `--data-dir` or `AIMOCKER_DATA_DIR`.
+- Data dir: defaults to the platform user data directory, with PID, logs and media separated per port; generated audio/video cache is fixed under the default data directory's `cache/` and shared across ports and custom data dirs. Override the data dir with `--data-dir` or `AIMOCKER_DATA_DIR`.
 - `status` / `stop` / `restart` default to port `8900` (or `AIMOCKER_PORT`); use `--port` for other instances.
 
 ### Configuration
@@ -66,6 +66,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 - Priority: request `output_config` > startup defaults > built-in defaults; standard fields `n` (image count 1-10), `size` (`WxH` for image/video), `seconds` / `duration` (video duration), `voice` (audio) override the matching defaults; top-level `response_format` overrides `output_config.response_format` for image (`b64_json` / `url`) and `output_config.format` for audio (`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`, also `url` / `bytes` for `response_format`).
 - Startup defaults: pass `--text-config` / `--image-config` / `--audio-config` / `--video-config` (JSON strings) to `start` / `restart`, or set `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`. Example: `aimocker start --image-config '{"format": "webp", "width": 256}'`.
 - Default output: image returns inline `b64_json`, audio returns audio bytes, and video is generated in the background and downloaded via `GET /v1/videos/{id}/content`; set `output_config.response_format=url` (or top-level `response_format=url`) for image/audio to get a JSON `url` served from `/media`. Audio responses include `X-Audio-Duration-Ms`, video creation/content responses include `X-Video-Duration-Ms`.
+- Cache: video and mp3 / opus / aac / flac audio are cached by generation parameters under the default data directory's `cache/` (LRU, up to 100 entries per type — video and audio each — shared across ports and custom data dirs); identical parameters reuse the cached media, while image, wav and pcm are generated on demand.
 - Example request: `{"prompt": "A cat", "output_config": {"format": "webp"}}`.
 
 ## Mock Response (`mock_response`)

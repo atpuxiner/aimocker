@@ -22,6 +22,16 @@ DEFAULT_PORT = 8900
 DEFAULT_DATA_DIR = Path(platformdirs.user_data_dir("aimocker", appauthor=False))
 
 
+def cache_dir() -> Path:
+    """缓存目录固定在默认数据目录根下，跨端口与自定义 data_dir 共享。"""
+    return DEFAULT_DATA_DIR / "cache"
+
+
+def pid_file(port: int | None = None, cfg: Settings | None = None) -> Path:
+    """PID 与文件锁固定在默认根目录，保证管理命令总能定位实例。"""
+    return DEFAULT_DATA_DIR / str(port or (cfg or settings).port) / "aimocker.pid"
+
+
 def data_dir(cfg: Settings | None = None) -> Path:
     """当前数据目录：cfg.data_dir 优先，否则平台默认目录。"""
     s = cfg or settings
@@ -48,11 +58,6 @@ def ensure_media_dir(port: int | None = None, cfg: Settings | None = None) -> st
 
 def log_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
     return instance_dir(port, cfg) / "logs"
-
-
-def pid_file(port: int | None = None, cfg: Settings | None = None) -> Path:
-    """PID 与文件锁固定在默认根目录，保证管理命令总能定位实例。"""
-    return DEFAULT_DATA_DIR / str(port or (cfg or settings).port) / "aimocker.pid"
 
 
 def daemon_log_file(port: int | None = None, cfg: Settings | None = None) -> Path:

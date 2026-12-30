@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import subprocess
 import wave
@@ -12,6 +13,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from aimocker.cache import MediaCache, cache_key
 from aimocker.mocks.base import BaseMock
 from aimocker.utils import (
     media_file_path,
@@ -36,9 +38,21 @@ AUDIO_FORMATS: dict[str, tuple[str, tuple[str, ...]]] = {
     "pcm": ("audio/pcm", ()),
 }
 
+_CACHEABLE_FORMATS = frozenset({"mp3", "opus", "aac", "flac"})
+_NOTES = (392.0, 440.0, 493.88, 523.25, 587.33, 659.25)
+
+
+def _tone_index(voice: str) -> int:
+    """voice 映射到六声音阶索引，音高相同的 voice 共享缓存。"""
+    return sum(voice.encode("utf-8")) % len(_NOTES)
+
 
 class AudioMock(BaseMock[tuple[bytes, str, int]]):
     """音频生成器。"""
+
+    def __init__(self, cfg: Settings) -> None:
+        super().__init__(cfg)
+        self.cache = MediaCache()
 
     def generate(self, *, out: AudioConfig | None = None, voice: str = "alloy") -> tuple[bytes, str, int]:
         """生成音频，返回 (字节, MIME, 时长ms)。"""
@@ -46,20 +60,29 @@ class AudioMock(BaseMock[tuple[bytes, str, int]]):
         fmt = cfg.format
         rate = cfg.sample_rate
         seconds = cfg.seconds
+        mime = AUDIO_FORMATS[fmt][0]
+        duration_ms = round(seconds * 1000)
+        cacheable = fmt in _CACHEABLE_FORMATS
+        key = cache_key(fmt, rate, f"{seconds:.6f}", _tone_index(voice)) if cacheable else ""
+        if cacheable:
+            cached = self.cache.get_bytes("audio", key, fmt)
+            if cached is not None:
+                return cached, mime, duration_ms
         pcm = self._pcm(rate, seconds, voice)
         if fmt == "pcm":
             data = pcm
         else:
             wav = self._wav(pcm, rate)
             data = wav if fmt == "wav" else self._transcode(wav, AUDIO_FORMATS[fmt][1])
-        return data, AUDIO_FORMATS[fmt][0], round(seconds * 1000)
+        if cacheable:
+            self.cache.put_bytes("audio", key, fmt, data)
+        return data, mime, duration_ms
 
     @staticmethod
     def _pcm(rate: int, seconds: float, voice: str) -> bytes:
         """合成双音提示音（五声音阶基频 + 泛音 + 柔和衰减包络），voice 决定音高。"""
         frames = int(rate * seconds)
-        notes = (392.0, 440.0, 493.88, 523.25, 587.33, 659.25)
-        root = notes[sum(voice.encode("utf-8")) % len(notes)]
+        root = _NOTES[_tone_index(voice)]
         offsets = ((0.0, root), (0.16, root * 1.25))
         fade = min(0.05, seconds / 2)
         t = np.arange(frames, dtype=np.float64) / rate
@@ -156,7 +179,7 @@ def create_router(cfg: Settings) -> APIRouter:
                 media_type = AUDIO_FORMATS[out.format][0]
             return Response(content=raw, media_type=media_type, headers=headers, status_code=status)
         voice = str(data["voice"]) if data.get("voice") is not None else "alloy"
-        audio, media_type, duration_ms = mock.generate(out=out, voice=voice)
+        audio, media_type, duration_ms = await asyncio.to_thread(mock.generate, out=out, voice=voice)
         if out.response_format == "url":
             rel = media_rel_path("aud", out.format)
             with open(media_file_path(mock.ensure_media_dir(), rel), "wb") as f:

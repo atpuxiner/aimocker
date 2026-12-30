@@ -14,7 +14,6 @@ from PIL import Image, ImageDraw
 
 from aimocker.mocks.base import BaseMock, MOCK_LABEL, label_font
 from aimocker.utils import (
-    PALETTE,
     MockResponse,
     Json,
     estimate_tokens,
@@ -25,6 +24,7 @@ from aimocker.utils import (
     merge_output,
     pick_format,
     prompt_from,
+    random_color,
     read_body,
     size_from_body,
 )
@@ -64,7 +64,9 @@ class ImageMock(BaseMock[list[Json]]):
         w, h = size or (cfg.width, cfg.height)
         items: list[Json] = []
         for _ in range(n):
-            base = random.choice(PALETTE)
+            base = random_color()
+            luma = 0.299 * base[0] + 0.587 * base[1] + 0.114 * base[2]
+            label_fill = (0, 0, 0) if luma > 150 else (255, 255, 255)
             img = Image.new("RGB", (w, h), base)
             draw = ImageDraw.Draw(img)
             for _ in range(random.randint(4, 12)):
@@ -73,7 +75,7 @@ class ImageMock(BaseMock[list[Json]]):
                 shade = tuple(max(0, min(255, c + random.randint(-70, 70))) for c in base)
                 draw.rectangle([min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)], fill=shade)
             font = label_font(max(10, min(24, min(w, h) // 12)))
-            draw.text((12, 12), MOCK_LABEL, font=font, fill=(255, 255, 255))
+            draw.text((12, 12), MOCK_LABEL, font=font, fill=label_fill)
             buf = io.BytesIO()
             img.save(buf, format=pil_fmt)
             raw = buf.getvalue()

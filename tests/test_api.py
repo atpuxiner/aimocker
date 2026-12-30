@@ -27,9 +27,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from aimocker.app import create_app
-from aimocker.config import Settings, media_dir
+from aimocker.cache import CACHE_LIMIT, MediaCache
+from aimocker.config import Settings, cache_dir, media_dir
+from aimocker.mocks.audio import AudioMock
 from aimocker.mocks.video import VideoMock, _GenerationCancelled
-from aimocker.utils import no_window_kwargs
+from aimocker.utils import no_window_kwargs, random_color
 
 TIMEOUT = 10
 IMAGE_FORMATS = {
@@ -1321,3 +1323,122 @@ def test_no_window_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
     check(
         no_window_kwargs(stdout=subprocess.DEVNULL) == {"stdout": subprocess.DEVNULL}, "非 Windows 不应传 creationflags"
     )
+
+
+def test_cache_limit_lru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """缓存固定在默认数据目录根下，音视频各 100 条上限并按最近使用淘汰。"""
+    default_root = tmp_path / "default"
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", default_root)
+    root = cache_dir()
+    check(root == default_root / "cache", f"缓存路径异常：{root}")
+    cache = MediaCache()
+    base = time.time_ns()
+    for i in range(CACHE_LIMIT):
+        key = f"a{i:02d}"
+        cache.put_bytes("audio", key, "bin", b"a")
+        stamp = base - (CACHE_LIMIT - i) * 10**9
+        os.utime(root / "audio" / f"{key}.bin", ns=(stamp, stamp))
+    for i in range(CACHE_LIMIT):
+        key = f"v{i:02d}"
+        cache.put_bytes("video", key, "bin", b"v")
+        stamp = base - (CACHE_LIMIT - i) * 10**9
+        os.utime(root / "video" / f"{key}.bin", ns=(stamp, stamp))
+    audio_files = [p for p in (root / "audio").iterdir() if p.is_file()]
+    video_files = [p for p in (root / "video").iterdir() if p.is_file()]
+    check(len(audio_files) == CACHE_LIMIT and len(video_files) == CACHE_LIMIT, "音视频应各自保留上限条数")
+    check(cache.get_bytes("audio", "a00", "bin") == b"a", "缓存读取失败")
+    stale = root / "audio" / ".tmp-stale"
+    stale.write_bytes(b"x")
+    old = time.time_ns() - 7200 * 10**9
+    os.utime(stale, ns=(old, old))
+    audio_new = f"a{CACHE_LIMIT:02d}"
+    video_new = f"v{CACHE_LIMIT:02d}"
+    cache.put_bytes("audio", audio_new, "bin", b"a")
+    audio_names = sorted(p.name for p in (root / "audio").iterdir() if p.is_file())
+    video_names = sorted(p.name for p in (root / "video").iterdir() if p.is_file())
+    check(len(audio_names) == CACHE_LIMIT and len(video_names) == CACHE_LIMIT, "单类缓存超过上限或影响另一类")
+    check("a00.bin" in audio_names and f"{audio_new}.bin" in audio_names, "最近访问或新写入条目被误淘汰")
+    check("a01.bin" not in audio_names, "最久未使用的音频条目未被淘汰")
+    check("v00.bin" in video_names, "音频淘汰不应影响视频缓存")
+    check(not stale.exists(), "过期临时文件未清理")
+    cache.put_bytes("video", video_new, "bin", b"v")
+    video_names = sorted(p.name for p in (root / "video").iterdir() if p.is_file())
+    check(len(video_names) == CACHE_LIMIT, f"视频缓存超过上限：{len(video_names)}")
+    check("v00.bin" not in video_names and f"{video_new}.bin" in video_names, "视频最久未使用条目未被淘汰")
+
+
+def test_video_cache_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """相同参数视频复用公共缓存，删除任务文件不影响缓存。"""
+    import aimocker.mocks.video as video_module
+
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", tmp_path / "default")
+    cfg = Settings(data_dir=str(tmp_path / "vid"), port=18994)
+    mock = VideoMock(cfg)
+    real_popen = subprocess.Popen
+    calls: list[object] = []
+
+    def spy(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        calls.append(args)
+        return real_popen(*args, **kwargs)
+
+    video_module.imageio_ffmpeg.get_ffmpeg_exe()  # 预热 ffmpeg 路径探测，避免计入调用次数
+    monkeypatch.setattr(video_module.subprocess, "Popen", spy)
+    rel1, _ = mock.generate()
+    check(len(calls) == 1, "首次视频应启动 ffmpeg")
+    path1 = media_dir(cfg=cfg) / rel1
+    first = path1.read_bytes()
+    path1.unlink()
+    rel2, _ = mock.generate()
+    check(len(calls) == 1, "相同参数视频应命中缓存")
+    check(rel2 != rel1, "缓存命中仍应生成新的任务媒体路径")
+    path2 = media_dir(cfg=cfg) / rel2
+    check(path2.exists() and path2.read_bytes() == first, "缓存命中内容不一致")
+    rel3, _ = VideoMock(cfg).generate()
+    check(rel3 != rel2 and len(calls) == 1, "视频缓存未跨实例复用")
+    cache_files = [p for p in (cache_dir() / "video").iterdir() if p.is_file()]
+    check(len(cache_files) == 1, "视频缓存未写入预期位置")
+    check(not (tmp_path / "vid" / "cache").exists(), "自定义 data_dir 不应单独建缓存目录")
+    mock.generate(out=cfg.video_config.model_copy(update={"format": "webm"}))
+    check(len(calls) == 2, "不同格式应重新生成")
+
+
+def test_audio_cache_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """音频转码结果按参数缓存，wav/pcm 不缓存。"""
+    import aimocker.mocks.audio as audio_module
+
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", tmp_path / "default")
+    cfg = Settings(data_dir=str(tmp_path / "aud"), port=18993)
+    mock = AudioMock(cfg)
+    real_run = subprocess.run
+    calls: list[object] = []
+
+    def spy(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        calls.append(args)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(audio_module.subprocess, "run", spy)
+    data1, mime1, _ = mock.generate(voice="alloy")
+    check(mime1 == "audio/mpeg", f"mp3 MIME 异常：{mime1}")
+    check(len(calls) == 1, "首次 mp3 应启动 ffmpeg")
+    data2, _, _ = mock.generate(voice="alloy")
+    check(data2 == data1, "音频缓存内容不一致")
+    check(len(calls) == 1, "相同参数音频应命中缓存")
+    data3, _, _ = AudioMock(cfg).generate(voice="alloy")
+    check(data3 == data1 and len(calls) == 1, "磁盘缓存未跨实例复用")
+    mock.generate(out=cfg.audio_config.model_copy(update={"format": "aac"}), voice="alloy")
+    check(len(calls) == 2, "不同音频格式应重新生成")
+    mock.generate(out=cfg.audio_config.model_copy(update={"seconds": 1.5}), voice="alloy")
+    check(len(calls) == 3, "不同音频时长应重新生成")
+    mock.generate(out=cfg.audio_config.model_copy(update={"format": "wav"}))
+    mock.generate(out=cfg.audio_config.model_copy(update={"format": "pcm"}))
+    check(len(calls) == 3, "wav/pcm 不应调用 ffmpeg")
+    cache_files = [p for p in (cache_dir() / "audio").iterdir() if p.is_file()]
+    check(len(cache_files) == 3, "wav/pcm 不应写入缓存")
+    check(not (tmp_path / "aud" / "cache").exists(), "自定义 data_dir 不应单独建缓存目录")
+
+
+def test_random_color() -> None:
+    """颜色不设固定调色板，随机 RGB 均在合法范围内。"""
+    colors = {random_color() for _ in range(16)}
+    check(all(len(c) == 3 and all(0 <= v <= 255 for v in c) for c in colors), "随机颜色非法")
+    check(len(colors) > 1, "随机颜色不应固定")

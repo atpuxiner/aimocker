@@ -25,7 +25,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 - 认证：默认不校验 API Key；指定 `--api-key` / `AIMOCKER_API_KEY` 后，`/v1/*` 需携带 `Authorization: Bearer <key>`（`/v1/messages` 也支持 `x-api-key`），否则 401。
 - `start` / `restart` 透传 aimocker 与 uvicorn 参数；也支持 `python -m aimocker start`、`uvicorn aimocker.app:app`。
-- 数据目录：默认平台用户数据目录，各端口的 PID、日志与媒体文件按端口隔离；`start` / `restart` 可用 `--data-dir` 或 `AIMOCKER_DATA_DIR` 指定。
+- 数据目录：默认平台用户数据目录，各端口的 PID、日志与媒体文件按端口隔离；音视频生成缓存固定存放在平台默认数据目录的 `cache/` 下，不随 `--data-dir` 变化，跨端口与自定义数据目录共享。`start` / `restart` 可用 `--data-dir` 或 `AIMOCKER_DATA_DIR` 指定数据目录。
 - `status` / `stop` / `restart` 不指定端口时按默认端口 `8900`（或 `AIMOCKER_PORT`），`--port` 可指定实例。
 
 ### 配置
@@ -66,6 +66,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 优先级：请求体 `output_config` > 启动默认配置 > 内置默认值；标准字段 `n`（图片张数 1-10）、`size`（图片/视频 `WxH`）、`seconds` / `duration`（视频时长）、`voice`（音频）可覆盖对应默认值；顶层 `response_format` 可覆盖图片的 `output_config.response_format`（`b64_json` / `url`）和音频的 `output_config.format`（`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`，也支持 `url` / `bytes` 设置 `response_format`）。
 - 启动默认配置：`start` / `restart` 传 `--text-config` / `--image-config` / `--audio-config` / `--video-config`（JSON 字符串），或设 `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`。例：`aimocker start --image-config '{"format": "webp", "width": 256}'`。
 - 默认输出：图片直接返回 `b64_json`、音频直接返回音频字节、视频后台生成并通过 `GET /v1/videos/{id}/content` 下载；图片/音频设置 `output_config.response_format=url`（或顶层 `response_format=url`）可改为返回由 `/media` 提供的 JSON `url`。音频响应含 `X-Audio-Duration-Ms`，视频创建/下载响应含 `X-Video-Duration-Ms`。
+- 生成缓存：视频与 mp3 / opus / aac / flac 音频按生成参数缓存在平台默认数据目录的 `cache/` 下（LRU，音频与视频各最多 100 条，跨端口与自定义数据目录共享），相同参数直接复用缓存；图片、wav、pcm 按需生成不缓存。
 - 请求示例：`{"prompt": "一只猫", "output_config": {"format": "webp"}}`。
 
 ## 模拟响应（mock_response）

@@ -94,6 +94,8 @@ _ENDPOINTS_HELP = (
     "  aimocker status --port 8901 / stop --port 8901 / restart --port 8901\n"
     "  Without --port, start listens on 8900 and status / stop / restart operate on the 8900 daemon (AIMOCKER_PORT changes the default port)\n"
     "  PID file: <default data dir>/<port>/aimocker.pid (fixed location, independent of --data-dir, used by management commands)\n"
+    "  Cache dir: <default data dir>/cache (fixed location, independent of --data-dir; "
+    "shared across ports, up to 100 LRU entries per type)\n"
     "  Log files: <data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
     "  Data dir: <data_dir> (defaults to <default data dir>; logs and media live under <data_dir>/<port>/)"
 )
@@ -323,7 +325,7 @@ _SERVER_PARAMS = [
         ["--data-dir"],
         type=click.Path(file_okay=False),
         default=None,
-        help="Data root for logs and media (PID file stays in the default data dir)",
+        help="Data root for logs and media (PID file and cache stay in the default data dir)",
     ),
     click.Option(
         ["--disable-docs"],

@@ -12,6 +12,7 @@ import binascii
 import json
 import mimetypes
 import os
+import random
 import re
 import subprocess
 import sys
@@ -29,7 +30,11 @@ from uuid_utils import uuid7
 type Json = dict[str, object]
 TConfig = TypeVar("TConfig", bound=BaseModel)
 
-PALETTE = [(30, 64, 120), (120, 40, 60), (40, 110, 90), (80, 60, 140), (20, 40, 80), (80, 20, 40)]
+
+def random_color() -> tuple[int, int, int]:
+    """生成不限范围的随机 RGB 颜色。"""
+    return random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)
+
 
 MEDIA_TYPES = {
     "jpg": "image/jpeg",
