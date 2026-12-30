@@ -1,5 +1,8 @@
 # history
 
+## v0.1.6
+- fix: 隐藏 Windows 子进程控制台窗口
+
 ## v0.1.5
 - refactor: 模拟延迟字段更名
 - docs: 修复文档图片

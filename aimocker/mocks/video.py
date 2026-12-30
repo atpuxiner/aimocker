@@ -30,6 +30,7 @@ from aimocker.utils import (
     merge_output,
     mock_error,
     mock_text,
+    no_window_kwargs,
     prompt_from,
     read_body,
     size_from_body,
@@ -118,7 +119,13 @@ class VideoMock(BaseMock[tuple[str, int]]):
             *VIDEO_FORMATS[fmt][1],
             path,
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            **no_window_kwargs(),
+        )
         if proc.stdin is None:
             raise HTTPException(status_code=500, detail="video writer init failed")
         font = label_font(max(10, min(24, min(w, h) // 12)))

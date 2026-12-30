@@ -29,6 +29,7 @@ from PIL import Image
 from aimocker.app import create_app
 from aimocker.config import Settings, media_dir
 from aimocker.mocks.video import VideoMock, _GenerationCancelled
+from aimocker.utils import no_window_kwargs
 
 TIMEOUT = 10
 IMAGE_FORMATS = {
@@ -67,11 +68,6 @@ ROUTES = {
 }
 PRESENT = object()  # expect.json 中表示该字段存在（值可为任意，含 None）
 _ABSENT = object()
-
-
-def no_window_kwargs(**extra: Any) -> dict[str, Any]:
-    """Windows 下隐藏子进程控制台，避免闪出 cmd 窗口。"""
-    return ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}) | extra
 
 
 def stop_proc(proc: subprocess.Popen[bytes]) -> None:
@@ -1310,3 +1306,18 @@ def test_non_ascii_api_key(tmp_path: Path) -> None:
             headers={b"authorization": b"Bearer wrong"},
         )
         check(r.status_code == 401, f"错误 Key 应为 401，实际 {r.status_code}")
+
+
+def test_no_window_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows 下应附加 CREATE_NO_WINDOW，其它平台仅透传参数。"""
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    check(no_window_kwargs() == {"creationflags": 0x08000000}, "Windows 未附加 CREATE_NO_WINDOW")
+    check(
+        no_window_kwargs(stdout=subprocess.DEVNULL) == {"creationflags": 0x08000000, "stdout": subprocess.DEVNULL},
+        "附加参数丢失",
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    check(
+        no_window_kwargs(stdout=subprocess.DEVNULL) == {"stdout": subprocess.DEVNULL}, "非 Windows 不应传 creationflags"
+    )

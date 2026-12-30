@@ -670,7 +670,9 @@ def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_
         "close_fds": True,
     }
     if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        )
     else:
         popen_kwargs["start_new_session"] = True
 

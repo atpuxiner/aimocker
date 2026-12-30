@@ -13,11 +13,13 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -51,6 +53,12 @@ MEDIA_TYPES = {
 _EXT_BY_MIME = {v: k for k, v in MEDIA_TYPES.items()}
 
 _SIZE_SEP = re.compile(r"[xX*]")
+
+
+def no_window_kwargs(**extra: Any) -> dict[str, Any]:
+    """Windows 下隐藏子进程控制台窗口，其它平台仅透传附加参数。"""
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    return flags | extra
 
 
 @dataclass

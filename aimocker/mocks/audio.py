@@ -13,7 +13,15 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from aimocker.mocks.base import BaseMock
-from aimocker.utils import media_file_path, media_read_bytes, media_rel_path, merge_output, mock_text, read_body
+from aimocker.utils import (
+    media_file_path,
+    media_read_bytes,
+    media_rel_path,
+    merge_output,
+    mock_text,
+    no_window_kwargs,
+    read_body,
+)
 
 if TYPE_CHECKING:
     from aimocker.config import AudioConfig, Settings
@@ -97,7 +105,7 @@ class AudioMock(BaseMock[tuple[bytes, str, int]]):
                 *args,
                 "pipe:1",
             ]
-            proc = subprocess.run(cmd, input=wav, capture_output=True)
+            proc = subprocess.run(cmd, input=wav, capture_output=True, **no_window_kwargs())
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=f"audio transcode failed: {exc}") from exc
         if proc.returncode != 0:
