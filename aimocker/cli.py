@@ -34,6 +34,10 @@ from aimocker.config import (
     AudioConfig,
     DEFAULT_DATA_DIR,
     ImageConfig,
+    MAX_CACHE_LIMIT,
+    MAX_MEDIA_LIMIT,
+    MIN_CACHE_LIMIT,
+    MIN_MEDIA_LIMIT,
     Settings,
     TextConfig,
     VideoConfig,
@@ -94,10 +98,12 @@ _ENDPOINTS_HELP = (
     "  aimocker status --port 8901 / stop --port 8901 / restart --port 8901\n"
     "  Without --port, start listens on 8900 and status / stop / restart operate on the 8900 daemon (AIMOCKER_PORT changes the default port)\n"
     "  PID file: <default data dir>/<port>/aimocker.pid (fixed location, independent of --data-dir, used by management commands)\n"
-    "  Cache dir: <default data dir>/cache (fixed location, independent of --data-dir; "
-    "shared across ports, up to 100 LRU entries per type)\n"
     "  Log files: <data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
-    "  Data dir: <data_dir> (defaults to <default data dir>; logs and media live under <data_dir>/<port>/)"
+    "  Data dir: <data_dir> (defaults to <default data dir>; logs and media live under <data_dir>/<port>/)\n"
+    "  Cache dir: <default data dir>/cache (fixed location, independent of --data-dir; shared across ports; "
+    "up to 200 LRU files per type; --cache-limit range 100-10000; reaching the limit removes the oldest half)\n"
+    "  Media files: <data_dir>/<port>/media (flat directory; --media-limit default 2000, range 100-10000; "
+    "reaching the limit removes the oldest half)"
 )
 
 
@@ -269,6 +275,8 @@ def _run_server(**kwargs: Any) -> None:
     host: str | None = kwargs.pop("host")
     port: int | None = kwargs.pop("port")
     log_level: str | None = kwargs.pop("log_level")
+    cache_limit: int | None = kwargs.pop("cache_limit", None)
+    media_limit: int | None = kwargs.pop("media_limit", None)
     _apply_configs(settings, kwargs)
 
     if host is not None:
@@ -281,6 +289,10 @@ def _run_server(**kwargs: Any) -> None:
         settings.disable_docs = True
     if log_level is not None:
         settings.log_level = log_level.upper()
+    if cache_limit is not None:
+        settings.cache_limit = cache_limit
+    if media_limit is not None:
+        settings.media_limit = media_limit
 
     # 同步最终配置，保证 --workers 子进程一致
     os.environ["AIMOCKER_HOST"] = settings.host
@@ -289,6 +301,8 @@ def _run_server(**kwargs: Any) -> None:
     os.environ["AIMOCKER_DISABLE_DOCS"] = "1" if settings.disable_docs else "0"
     os.environ["AIMOCKER_LOG_LEVEL"] = settings.log_level.upper()
     os.environ["AIMOCKER_DATA_DIR"] = str(data_dir())
+    os.environ["AIMOCKER_CACHE_LIMIT"] = str(settings.cache_limit)
+    os.environ["AIMOCKER_MEDIA_LIMIT"] = str(settings.media_limit)
 
     # 后台进程将 stdout/stderr 接入按大小轮转的日志文件
     daemon_log = os.environ.get(_DAEMON_LOG_ENV)
@@ -331,6 +345,24 @@ _SERVER_PARAMS = [
         ["--disable-docs"],
         is_flag=True,
         help="Disable /docs and /openapi.json (enabled by default)",
+    ),
+    click.Option(
+        ["--cache-limit"],
+        type=click.IntRange(min=MIN_CACHE_LIMIT, max=MAX_CACHE_LIMIT),
+        default=None,
+        help=(
+            f"Max cache files per type; reaching it removes the oldest half; "
+            f"range {MIN_CACHE_LIMIT}-{MAX_CACHE_LIMIT} (default {settings.cache_limit})"
+        ),
+    ),
+    click.Option(
+        ["--media-limit"],
+        type=click.IntRange(min=MIN_MEDIA_LIMIT, max=MAX_MEDIA_LIMIT),
+        default=None,
+        help=(
+            f"Max media files per instance; reaching it removes the oldest half; "
+            f"range {MIN_MEDIA_LIMIT}-{MAX_MEDIA_LIMIT} (default {settings.media_limit})"
+        ),
     ),
     click.Option(
         ["--text-config"],

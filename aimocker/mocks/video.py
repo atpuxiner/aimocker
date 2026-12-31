@@ -82,7 +82,7 @@ class VideoMock(BaseMock[tuple[str, int]]):
 
     def __init__(self, cfg: Settings) -> None:
         super().__init__(cfg)
-        self.cache = MediaCache()
+        self.cache = MediaCache(cfg.cache_limit)
 
     def generate(
         self,
@@ -109,6 +109,7 @@ class VideoMock(BaseMock[tuple[str, int]]):
             raise _GenerationCancelled
         key = cache_key(fmt, w, h, frames, f"{out_fps:.6f}")
         if self.cache.get_file("video", key, fmt, path):
+            self.trim_media()
             return rel, round(duration * 1000)
         cmd = [
             imageio_ffmpeg.get_ffmpeg_exe(),
@@ -147,6 +148,7 @@ class VideoMock(BaseMock[tuple[str, int]]):
         base = np.array(random_color(), dtype=np.int16)
         dx = random.randint(-40, 40)
         aborted = False
+        failed = False
         try:
             for i in range(frames):
                 if cancelled is not None and cancelled():
@@ -164,16 +166,24 @@ class VideoMock(BaseMock[tuple[str, int]]):
         except _GenerationCancelled:
             raise
         except OSError as exc:
+            failed = True
             raise HTTPException(status_code=500, detail=f"video writer failed: {exc}") from exc
         finally:
-            proc.stdin.close()
+            with suppress(OSError):
+                proc.stdin.close()
             err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-            if proc.wait(timeout=30) != 0 and not aborted:
-                raise HTTPException(status_code=500, detail=f"video encode failed: {err[:300]}")
-            if aborted:
+            try:
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+            if aborted or failed or rc != 0:
                 with suppress(OSError):
                     os.unlink(path)
+            if rc != 0 and not aborted and not failed:
+                raise HTTPException(status_code=500, detail=f"video encode failed: {err[:300]}")
         self.cache.put_file("video", key, fmt, path)
+        self.trim_media()
         return rel, round(duration * 1000)
 
 
@@ -287,6 +297,7 @@ def create_router(cfg: Settings) -> APIRouter:
                     f.write(mock_text(mock_resp).encode("utf-8"))
                 job["rel"] = rel
             job.update(status="completed", progress=100, completed_at=int(time.time()))
+            mock.trim_media()
             created = _public_job(job)
         else:
             created = _public_job(job)

@@ -52,7 +52,7 @@ class AudioMock(BaseMock[tuple[bytes, str, int]]):
 
     def __init__(self, cfg: Settings) -> None:
         super().__init__(cfg)
-        self.cache = MediaCache()
+        self.cache = MediaCache(cfg.cache_limit)
 
     def generate(self, *, out: AudioConfig | None = None, voice: str = "alloy") -> tuple[bytes, str, int]:
         """生成音频，返回 (字节, MIME, 时长ms)。"""
@@ -166,6 +166,8 @@ def create_router(cfg: Settings) -> APIRouter:
         if mock_resp and mock_resp.has_content:
             saved = mock.mock_media(mock_resp, prefix="aud", default_ext="mp3", base_url=base_url)
             if out.response_format == "url":
+                if saved:
+                    mock.trim_media()
                 return JSONResponse(
                     content={"url": saved[1] if saved else mock_text(mock_resp), "duration_ms": duration_ms},
                     headers=headers,
@@ -184,6 +186,7 @@ def create_router(cfg: Settings) -> APIRouter:
             rel = media_rel_path("aud", out.format)
             with open(media_file_path(mock.ensure_media_dir(), rel), "wb") as f:
                 f.write(audio)
+            mock.trim_media()
             return JSONResponse(
                 content={"url": f"{base_url}/media/{rel}", "duration_ms": duration_ms},
                 headers=headers,

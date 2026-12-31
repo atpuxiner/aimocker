@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from PIL import ImageFont
 
 from aimocker.config import ensure_media_dir
-from aimocker.utils import MockResponse, Json, mock_error, mock_response_from, mock_save_media
+from aimocker.utils import MockResponse, Json, mock_error, mock_response_from, mock_save_media, trim_media_files
 
 if TYPE_CHECKING:
     from aimocker.config import Settings
@@ -32,6 +32,10 @@ class BaseMock[T](ABC):
     def ensure_media_dir(self) -> str:
         """确保媒体目录存在。"""
         return ensure_media_dir(cfg=self.cfg)
+
+    def trim_media(self) -> None:
+        """媒体文件达到上限时删除最旧一半。"""
+        trim_media_files(self.ensure_media_dir(), self.cfg.media_limit)
 
     @abstractmethod
     def generate(self) -> T:
@@ -59,5 +63,5 @@ class BaseMock[T](ABC):
     def mock_media(
         self, mock_resp: MockResponse, *, prefix: str, default_ext: str, base_url: str
     ) -> tuple[str, str, str, str] | None:
-        """若模拟内容为 data URI，落盘到媒体目录的年月子目录，返回 (相对路径, url, MIME, base64)。"""
+        """若模拟内容为 data URI，平铺落盘到媒体目录，返回 (相对路径, url, MIME, base64)。"""
         return mock_save_media(mock_resp, prefix, default_ext, self.ensure_media_dir(), base_url)

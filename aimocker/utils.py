@@ -16,10 +16,11 @@ import random
 import re
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from fastapi import HTTPException, Request
@@ -225,16 +226,48 @@ def mock_data_uri(value: object) -> tuple[bytes, str] | None:
         raise HTTPException(status_code=400, detail="invalid mock_response.content data URI") from exc
 
 
+_MEDIA_LOCK = threading.Lock()
+
+
 def media_rel_path(prefix: str, ext: str) -> str:
-    """生成媒体文件相对路径：<YYMM>/<prefix>_<uuid>.<ext>，年月按生成时刻取（两位年）。"""
-    return f"{datetime.now().strftime('%y%m')}/{prefix}_{uuid7().hex}.{ext}"
+    """生成媒体文件相对路径：<prefix>_<uuid>.<ext>，平铺在媒体目录下。"""
+    return f"{prefix}_{uuid7().hex}.{ext}"
 
 
 def media_file_path(media_dir: str, rel: str) -> str:
-    """拼接媒体文件路径并确保所在年月子目录存在。"""
+    """拼接媒体文件路径并确保目标目录存在。"""
     path = os.path.normpath(os.path.join(media_dir, rel))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
+
+
+def trim_media_files(media_dir: str | Path, limit: int) -> None:
+    """媒体文件达到上限时只统计平铺文件并删除最旧一半。"""
+    if limit <= 0:
+        return
+    root = Path(media_dir)
+    with _MEDIA_LOCK:
+        try:
+            if len(os.listdir(root)) < limit:
+                return
+            with os.scandir(root) as entries:
+                files = [entry for entry in entries if entry.is_file()]
+        except OSError:
+            return
+        if len(files) < limit:
+            return
+        stats: list[tuple[int, str]] = []
+        for entry in files:
+            with suppress(OSError):
+                stats.append((entry.stat().st_mtime_ns, entry.path))
+        keep = (limit + 1) // 2
+        overflow = len(stats) - keep
+        if overflow <= 0:
+            return
+        stats.sort(key=lambda item: item[0])
+        for _, path in stats[:overflow]:
+            with suppress(OSError):
+                os.unlink(path)
 
 
 def media_read_bytes(media_dir: str, rel: str, *, remove: bool = False) -> bytes:

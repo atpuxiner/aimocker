@@ -23,16 +23,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from aimocker.app import create_app
-from aimocker.cache import CACHE_LIMIT, MediaCache
+from aimocker.cache import MediaCache
 from aimocker.config import AudioConfig, ImageConfig, Settings, TextConfig, VideoConfig, cache_dir, media_dir
 from aimocker.mocks.audio import AudioMock
+from aimocker.mocks.image import ImageMock
 from aimocker.mocks.text import TextMock
 from aimocker.mocks.video import VideoMock, _GenerationCancelled
-from aimocker.utils import no_window_kwargs, random_color
+from aimocker.utils import media_rel_path, no_window_kwargs, random_color, trim_media_files
 
 TIMEOUT = 10
 IMAGE_FORMATS = {
@@ -1213,6 +1215,12 @@ CASES: list[dict[str, Any]] = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def isolate_default_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离默认数据目录，避免测试触碰真实缓存。"""
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", tmp_path / "default-data")
+
+
 @pytest.fixture(scope="session")
 def api_state() -> dict[str, Any]:
     """用例共享状态（如 /openapi.json 是否可用）。"""
@@ -1296,6 +1304,40 @@ def test_video_generation_cancel_cleans_file(tmp_path: Path) -> None:
     check(not (media_dir(cfg=cfg) / paths[0]).exists(), "取消后媒体文件未清理")
 
 
+def test_video_encode_failure_cleans_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """视频编码失败时应清理残留文件且不写入缓存。"""
+    import aimocker.mocks.video as video_module
+
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", tmp_path / "default")
+    cfg = Settings(data_dir=str(tmp_path / "vid"), port=18995)
+    mock = VideoMock(cfg)
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stderr = io.BytesIO(b"encode boom")
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(video_module.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(video_module.imageio_ffmpeg, "get_ffmpeg_exe", lambda: "ffmpeg")
+    paths: list[str] = []
+    out = VideoConfig(width=16, height=16, fps=2, frames=2, format="mp4")
+    with pytest.raises(HTTPException) as excinfo:
+        mock.generate(out=out, on_path=paths.append)
+    check(excinfo.value.status_code == 500, "编码失败应返回 500")
+    check(len(paths) == 1, "未回调媒体路径")
+    media_files = [p for p in media_dir(cfg=cfg).iterdir() if p.is_file()]
+    check(not media_files, f"编码失败后残留媒体文件：{media_files}")
+    cache_dir_path = cache_dir() / "video"
+    cache_files = list(cache_dir_path.iterdir()) if cache_dir_path.exists() else []
+    check(not cache_files, f"编码失败不应写入缓存：{cache_files}")
+
+
 def test_non_ascii_api_key(tmp_path: Path) -> None:
     """非 ASCII API Key 不应触发 compare_digest TypeError。"""
     cfg = Settings(data_dir=str(tmp_path / "key"), port=18996, api_key="密钥")
@@ -1327,45 +1369,95 @@ def test_no_window_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cache_limit_lru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """缓存固定在默认数据目录根下，音视频各 100 条上限并按最近使用淘汰。"""
+    """缓存固定在默认数据目录根下，达到上限时按最近使用删除最旧一半。"""
     default_root = tmp_path / "default"
     monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", default_root)
     root = cache_dir()
     check(root == default_root / "cache", f"缓存路径异常：{root}")
-    cache = MediaCache()
+    limit = 4
+    cache = MediaCache(limit)
     base = time.time_ns()
-    for i in range(CACHE_LIMIT):
-        key = f"a{i:02d}"
+    for i in range(3):
+        key = f"a{i}"
         cache.put_bytes("audio", key, "bin", b"a")
-        stamp = base - (CACHE_LIMIT - i) * 10**9
+        stamp = base - (3 - i) * 10**9
         os.utime(root / "audio" / f"{key}.bin", ns=(stamp, stamp))
-    for i in range(CACHE_LIMIT):
-        key = f"v{i:02d}"
-        cache.put_bytes("video", key, "bin", b"v")
-        stamp = base - (CACHE_LIMIT - i) * 10**9
-        os.utime(root / "video" / f"{key}.bin", ns=(stamp, stamp))
-    audio_files = [p for p in (root / "audio").iterdir() if p.is_file()]
-    video_files = [p for p in (root / "video").iterdir() if p.is_file()]
-    check(len(audio_files) == CACHE_LIMIT and len(video_files) == CACHE_LIMIT, "音视频应各自保留上限条数")
-    check(cache.get_bytes("audio", "a00", "bin") == b"a", "缓存读取失败")
+    check(cache.get_bytes("audio", "a0", "bin") == b"a", "缓存读取失败")
     stale = root / "audio" / ".tmp-stale"
     stale.write_bytes(b"x")
     old = time.time_ns() - 7200 * 10**9
     os.utime(stale, ns=(old, old))
-    audio_new = f"a{CACHE_LIMIT:02d}"
-    video_new = f"v{CACHE_LIMIT:02d}"
-    cache.put_bytes("audio", audio_new, "bin", b"a")
+    cache.put_bytes("audio", "a3", "bin", b"a")
     audio_names = sorted(p.name for p in (root / "audio").iterdir() if p.is_file())
-    video_names = sorted(p.name for p in (root / "video").iterdir() if p.is_file())
-    check(len(audio_names) == CACHE_LIMIT and len(video_names) == CACHE_LIMIT, "单类缓存超过上限或影响另一类")
-    check("a00.bin" in audio_names and f"{audio_new}.bin" in audio_names, "最近访问或新写入条目被误淘汰")
-    check("a01.bin" not in audio_names, "最久未使用的音频条目未被淘汰")
-    check("v00.bin" in video_names, "音频淘汰不应影响视频缓存")
+    check(len(audio_names) == 2, f"音频达到上限后应保留一半：{audio_names}")
+    check("a0.bin" in audio_names and "a3.bin" in audio_names, "最近访问或新写入条目被误淘汰")
+    check("a1.bin" not in audio_names and "a2.bin" not in audio_names, "最久未使用的音频条目未被淘汰")
     check(not stale.exists(), "过期临时文件未清理")
-    cache.put_bytes("video", video_new, "bin", b"v")
+    for i in range(3):
+        key = f"v{i}"
+        cache.put_bytes("video", key, "bin", b"v")
+        stamp = base - (3 - i) * 10**9
+        os.utime(root / "video" / f"{key}.bin", ns=(stamp, stamp))
     video_names = sorted(p.name for p in (root / "video").iterdir() if p.is_file())
-    check(len(video_names) == CACHE_LIMIT, f"视频缓存超过上限：{len(video_names)}")
-    check("v00.bin" not in video_names and f"{video_new}.bin" in video_names, "视频最久未使用条目未被淘汰")
+    check(video_names == ["v0.bin", "v1.bin", "v2.bin"], f"音频淘汰不应影响视频缓存：{video_names}")
+    cache.put_bytes("video", "v3", "bin", b"v")
+    video_names = sorted(p.name for p in (root / "video").iterdir() if p.is_file())
+    check(
+        len(video_names) == 2 and "v0.bin" not in video_names and "v1.bin" not in video_names,
+        f"视频达到上限后应删除最旧一半：{video_names}",
+    )
+    check("v2.bin" in video_names and "v3.bin" in video_names, "视频最近条目被误淘汰")
+
+
+def test_cache_ignores_empty_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """空的缓存文件视为损坏，读取返回未命中并删除。"""
+    root = tmp_path / "default"
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", root)
+    cache = MediaCache(200)
+    audio = root / "cache" / "audio"
+    audio.mkdir(parents=True)
+    empty = audio / "bad.mp3"
+    empty.write_bytes(b"")
+    check(cache.get_bytes("audio", "bad", "mp3") is None, "空音频缓存应未命中")
+    check(not empty.exists(), "空音频缓存文件应被删除")
+    video = root / "cache" / "video"
+    video.mkdir(parents=True)
+    empty_video = video / "bad.mp4"
+    empty_video.write_bytes(b"")
+    dest = tmp_path / "out.mp4"
+    check(cache.get_file("video", "bad", "mp4", dest) is False, "空视频缓存应未命中")
+    check(not dest.exists(), "空视频缓存不应被复制")
+    check(not empty_video.exists(), "空视频缓存文件应被删除")
+
+
+def test_cache_trim_on_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """启动时按上限清理各类型缓存并清理过期临时文件。"""
+    default_root = tmp_path / "default"
+    monkeypatch.setattr("aimocker.config.DEFAULT_DATA_DIR", default_root)
+    cache_root = cache_dir()
+    now = time.time_ns()
+    for kind in ("audio", "video"):
+        base = cache_root / kind
+        base.mkdir(parents=True)
+        for i in range(100):
+            path = base / f"{kind}{i:03d}.bin"
+            path.write_bytes(b"x")
+            stamp = now - (100 - i) * 10**9
+            os.utime(path, ns=(stamp, stamp))
+        stale = base / ".tmp-stale"
+        stale.write_bytes(b"x")
+        old = now - 7200 * 10**9
+        os.utime(stale, ns=(old, old))
+    cfg = Settings(data_dir=str(tmp_path / "data"), port=18990, cache_limit=100)
+    with TestClient(create_app(cfg)):
+        pass
+    for kind in ("audio", "video"):
+        base = cache_root / kind
+        names = {p.name for p in base.iterdir() if p.is_file()}
+        check(f"{kind}050.bin" in names and f"{kind}099.bin" in names, f"启动缓存清理误删最新：{kind}")
+        check(f"{kind}000.bin" not in names and f"{kind}049.bin" not in names, f"启动缓存清理未删最旧：{kind}")
+        check(len(names) == 50, f"启动缓存清理未保留一半：{kind} {len(names)}")
+        check(not (base / ".tmp-stale").exists(), f"启动未清理过期临时文件：{kind}")
 
 
 def test_video_cache_hit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1490,3 +1582,57 @@ def test_default_output_configs() -> None:
         "视频默认参数异常",
     )
     check(video.frames / video.fps == 5.0, "视频默认时长应为 5 秒")
+
+
+def test_media_limit_trim(tmp_path: Path) -> None:
+    """媒体文件达到上限时只统计平铺文件并删除最旧一半。"""
+    root = tmp_path / "media"
+    legacy = root / "2412"
+    legacy.mkdir(parents=True)
+    legacy_file = legacy / "legacy.png"
+    legacy_file.write_bytes(b"x")
+    base = time.time_ns()
+    os.utime(legacy_file, ns=(base - 90 * 10**9, base - 90 * 10**9))
+    entries = [
+        (root / "img_old1.png", base - 60 * 10**9),
+        (root / "img_old2.png", base - 50 * 10**9),
+        (root / "img_old3.png", base - 40 * 10**9),
+        (root / "img_new1.png", base - 30 * 10**9),
+    ]
+    for path, stamp in entries:
+        path.write_bytes(b"x")
+        os.utime(path, ns=(stamp, stamp))
+    trim_media_files(root, 4)
+    names = {p.name for p in root.iterdir() if p.is_file()}
+    check(names == {"img_old3.png", "img_new1.png"}, f"平铺媒体清理异常：{names}")
+    check(legacy_file.exists(), "旧子目录文件不应参与统计或清理")
+    rel = media_rel_path("img", "png")
+    check(rel.startswith("img_") and rel.endswith(".png") and "/" not in rel, f"媒体路径应为平铺：{rel}")
+
+
+def test_media_limit_via_mock_and_startup(tmp_path: Path) -> None:
+    """生成媒体和启动时均按上限清理，媒体目录保持平铺。"""
+    cfg = Settings(data_dir=str(tmp_path / "media"), port=18992, media_limit=100)
+    mock = ImageMock(cfg)
+    out = ImageConfig(width=8, height=8, format="png", response_format="url")
+    urls = [mock.generate(out=out)[0]["url"] for _ in range(100)]
+    media = media_dir(cfg=cfg)
+    files = [p for p in media.iterdir() if p.is_file()]
+    check(len(files) == 50, f"media 达到上限后应保留一半：{len(files)}")
+    check(not any(p.is_dir() for p in media.iterdir()), "媒体目录不应再创建年月子目录")
+    old_name = urls[0].rsplit("/", 1)[-1]
+    check(not (media / old_name).exists(), "最旧媒体未被清理")
+    cfg2 = Settings(data_dir=str(tmp_path / "startup"), port=18991, media_limit=100)
+    startup_media = media_dir(cfg=cfg2)
+    startup_media.mkdir(parents=True, exist_ok=True)
+    for i in range(100):
+        path = startup_media / f"img_startup_{i:03d}.png"
+        path.write_bytes(b"x")
+        stamp = time.time_ns() - (i + 10) * 10**9
+        os.utime(path, ns=(stamp, stamp))
+    with TestClient(create_app(cfg2)):
+        pass
+    remaining = [p for p in startup_media.iterdir() if p.is_file()]
+    check(len(remaining) == 50, f"启动清理未保留一半：{len(remaining)}")
+    check((startup_media / "img_startup_000.png").exists(), "启动清理误删最新文件")
+    check(not (startup_media / "img_startup_050.png").exists(), "启动清理未删除最旧文件")

@@ -88,6 +88,8 @@ class ImageMock(BaseMock[list[Json]]):
                     f.write(raw)
                 item["url"] = f"{base_url}/media/{rel}"
             items.append(item)
+        if resp_fmt == "url":
+            self.trim_media()
         return items
 
     def mock_items(self, mock_resp: MockResponse, prompt: str, out: ImageConfig, n: int, base_url: str) -> list[Json]:
@@ -100,6 +102,8 @@ class ImageMock(BaseMock[list[Json]]):
         else:
             saved = self.mock_media(mock_resp, prefix="img", default_ext="png", base_url=base_url)
             item["url"] = saved[1] if saved else text
+            if saved:
+                self.trim_media()
         return [dict(item) for _ in range(n)]
 
 

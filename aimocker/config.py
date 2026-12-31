@@ -20,6 +20,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8900
 DEFAULT_DATA_DIR = Path(platformdirs.user_data_dir("aimocker", appauthor=False))
+DEFAULT_CACHE_LIMIT = 200
+DEFAULT_MEDIA_LIMIT = 2000
+MIN_CACHE_LIMIT = 100
+MIN_MEDIA_LIMIT = 100
+MAX_CACHE_LIMIT = 10_000
+MAX_MEDIA_LIMIT = 10_000
 
 
 def cache_dir() -> Path:
@@ -117,6 +123,8 @@ class Settings(BaseSettings):
     disable_docs: bool = False
     log_level: str = "INFO"
     data_dir: str = ""
+    cache_limit: Annotated[int, Field(ge=MIN_CACHE_LIMIT, le=MAX_CACHE_LIMIT)] = DEFAULT_CACHE_LIMIT
+    media_limit: Annotated[int, Field(ge=MIN_MEDIA_LIMIT, le=MAX_MEDIA_LIMIT)] = DEFAULT_MEDIA_LIMIT
     text_config: TextConfig = Field(default_factory=TextConfig)
     image_config: ImageConfig = Field(default_factory=ImageConfig)
     audio_config: AudioConfig = Field(default_factory=AudioConfig)

@@ -33,7 +33,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 `start` / `restart` 均支持：
 
 - 启动参数（主要）：`--host`、`--port`、`--api-key`、`--disable-docs`、`--log-level`、`--data-dir`、`--text-config`、`--image-config`、`--audio-config`、`--video-config`；更多见 `aimocker start --help`
-- 环境变量（也可写入执行命令时的工作目录 `.env.aimocker`）：`AIMOCKER_HOST`、`AIMOCKER_PORT`、`AIMOCKER_API_KEY`、`AIMOCKER_DISABLE_DOCS`、`AIMOCKER_LOG_LEVEL`、`AIMOCKER_DATA_DIR`、`AIMOCKER_TEXT_CONFIG`、`AIMOCKER_IMAGE_CONFIG`、`AIMOCKER_AUDIO_CONFIG`、`AIMOCKER_VIDEO_CONFIG`
+- 环境变量（也可写入执行命令时的工作目录 `.env.aimocker`）：`AIMOCKER_HOST`、`AIMOCKER_PORT`、`AIMOCKER_API_KEY`、`AIMOCKER_DISABLE_DOCS`、`AIMOCKER_LOG_LEVEL`、`AIMOCKER_DATA_DIR`、`AIMOCKER_CACHE_LIMIT`、`AIMOCKER_MEDIA_LIMIT`、`AIMOCKER_TEXT_CONFIG`、`AIMOCKER_IMAGE_CONFIG`、`AIMOCKER_AUDIO_CONFIG`、`AIMOCKER_VIDEO_CONFIG`
 - 优先级：命令行 > 环境变量 > `.env.aimocker` > 默认值
 
 `start` 另有 `-d` / `--force` / `--wait`，`restart` 另有 `--wait` / `--timeout`。
@@ -66,7 +66,8 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 优先级：请求体 `output_config` > 启动默认配置 > 内置默认值；标准字段 `n`（图片张数 1-10）、`size`（图片/视频 `WxH`）、`seconds` / `duration`（视频时长）、`voice`（音频）可覆盖对应默认值；顶层 `response_format` 可覆盖图片的 `output_config.response_format`（`b64_json` / `url`）和音频的 `output_config.format`（`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`，也支持 `url` / `bytes` 设置 `response_format`）。
 - 启动默认配置：`start` / `restart` 传 `--text-config` / `--image-config` / `--audio-config` / `--video-config`（JSON 字符串），或设 `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`。例：`aimocker start --image-config '{"format": "webp", "width": 256}'`。
 - 默认输出：图片直接返回 `b64_json`、音频直接返回音频字节、视频后台生成并通过 `GET /v1/videos/{id}/content` 下载；图片/音频设置 `output_config.response_format=url`（或顶层 `response_format=url`）可改为返回由 `/media` 提供的 JSON `url`。音频响应含 `X-Audio-Duration-Ms`，视频创建/下载响应含 `X-Video-Duration-Ms`。
-- 生成缓存：视频与 mp3 / opus / aac / flac 音频按生成参数缓存在平台默认数据目录的 `cache/` 下（LRU，音频与视频各最多 100 条，跨端口与自定义数据目录共享），相同参数直接复用缓存；图片、wav、pcm 按需生成不缓存。
+- 生成缓存：视频与 mp3 / opus / aac / flac 音频按生成参数缓存在平台默认数据目录的 `cache/` 下（跨端口与自定义数据目录共享；每类达到 `--cache-limit` / `AIMOCKER_CACHE_LIMIT` 上限时删除最旧一半，范围 100-10000，默认音频、视频各 200 条），相同参数直接复用缓存；图片、wav、pcm 按需生成不缓存。
+- 媒体限制：媒体文件平铺存放在 `<data_dir>/<port>/media/` 下，达到 `--media-limit` / `AIMOCKER_MEDIA_LIMIT`（范围 100-10000，默认每实例 2000 个）时删除最旧一半。
 - 请求示例：`{"prompt": "一只猫", "output_config": {"format": "webp"}}`。
 
 ## 模拟响应（mock_response）

@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -104,16 +103,15 @@ def test_pid_lock_per_port_and_pid_file_write(tmp_path: Path) -> None:
         assert pid_a.exists()
 
 
-def test_media_rel_path_uses_yymm(tmp_path: Path) -> None:
+def test_media_rel_path_is_flat(tmp_path: Path) -> None:
     from aimocker.utils import media_file_path, media_rel_path
 
     rel = media_rel_path("img", "png")
-    prefix, name = rel.split("/", 1)
-    assert prefix == datetime.now().strftime("%y%m") and len(prefix) == 4
-    assert name.startswith("img_") and name.endswith(".png")
+    assert "/" not in rel and "\\" not in rel
+    assert rel.startswith("img_") and rel.endswith(".png")
     path = media_file_path(str(tmp_path), rel)
-    assert Path(path) == tmp_path / prefix / name
-    assert (tmp_path / prefix).is_dir()
+    assert Path(path) == tmp_path / rel
+    assert tmp_path.is_dir()
 
 
 def test_settings_reads_env_aimocker_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -131,8 +129,12 @@ def test_settings_reads_env_aimocker_only(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert s.port == 2222
     assert s.api_key == ""
     assert s.image_config.width == 64
+    assert (s.cache_limit, s.media_limit) == (200, 2000)
     monkeypatch.setenv("AIMOCKER_PORT", "3333")
-    assert Settings().port == 3333
+    monkeypatch.setenv("AIMOCKER_CACHE_LIMIT", "180")
+    monkeypatch.setenv("AIMOCKER_MEDIA_LIMIT", "600")
+    s2 = Settings()
+    assert (s2.port, s2.cache_limit, s2.media_limit) == (3333, 180, 600)
 
 
 def test_run_server_cli_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,6 +151,8 @@ def test_run_server_cli_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> N
         ("disable_docs", False),
         ("log_level", "INFO"),
         ("data_dir", ""),
+        ("cache_limit", 200),
+        ("media_limit", 2000),
     ):
         monkeypatch.setattr(settings, name, value)
     snapshot = dict(os.environ)
@@ -159,6 +163,8 @@ def test_run_server_cli_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> N
             host="127.0.0.1",
             port=2222,
             log_level="debug",
+            cache_limit=150,
+            media_limit=500,
             text_config='{"chars": 12}',
             image_config=None,
             audio_config=None,
@@ -169,8 +175,47 @@ def test_run_server_cli_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> N
         os.environ.update(snapshot)
     assert (settings.host, settings.port, settings.api_key) == ("127.0.0.1", 2222, "sk-cli")
     assert settings.disable_docs is True and settings.log_level == "DEBUG"
+    assert (settings.cache_limit, settings.media_limit) == (150, 500)
     assert settings.text_config.chars == 12
     assert (captured["host"], captured["port"], captured["log_level"]) == ("127.0.0.1", 2222, "debug")
+
+
+def test_limit_range_constraints(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from click.testing import CliRunner
+    from pydantic import ValidationError
+
+    from aimocker.config import MAX_CACHE_LIMIT, MAX_MEDIA_LIMIT, MIN_CACHE_LIMIT, MIN_MEDIA_LIMIT, Settings
+
+    for key in list(os.environ):
+        if key.startswith("AIMOCKER_"):
+            monkeypatch.delenv(key)
+    monkeypatch.chdir(tmp_path)
+    low = Settings(cache_limit=MIN_CACHE_LIMIT, media_limit=MIN_MEDIA_LIMIT)
+    assert (low.cache_limit, low.media_limit) == (100, 100)
+    high = Settings(cache_limit=MAX_CACHE_LIMIT, media_limit=MAX_MEDIA_LIMIT)
+    assert (high.cache_limit, high.media_limit) == (10_000, 10_000)
+    for kwargs in (
+        {"cache_limit": 0},
+        {"cache_limit": MIN_CACHE_LIMIT - 1},
+        {"media_limit": 0},
+        {"media_limit": MIN_MEDIA_LIMIT - 1},
+        {"cache_limit": MAX_CACHE_LIMIT + 1},
+        {"media_limit": MAX_MEDIA_LIMIT + 1},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(**kwargs)
+    options = {opt.name: opt for opt in cli._SERVER_PARAMS}
+    assert (options["cache_limit"].type.min, options["cache_limit"].type.max) == (MIN_CACHE_LIMIT, MAX_CACHE_LIMIT)
+    assert (options["media_limit"].type.min, options["media_limit"].type.max) == (MIN_MEDIA_LIMIT, MAX_MEDIA_LIMIT)
+    runner = CliRunner()
+    for args in (
+        ["start", "--cache-limit", "0"],
+        ["start", "--cache-limit", "10001"],
+        ["start", "--media-limit", "99"],
+        ["start", "--media-limit", "10001"],
+    ):
+        result = runner.invoke(cli.cli, args)
+        assert result.exit_code != 0, args
 
 
 def test_instance_paths_are_port_scoped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -12,16 +12,18 @@ import hmac
 import json
 import math
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from uuid_utils import uuid7
 
 from aimocker import __version__
+from aimocker.cache import MediaCache
 from aimocker.config import Settings, media_dir, settings
 from aimocker.logging import client_ip_var, logger, request_id_var
 from aimocker.mocks import audio, image, text, video
-from aimocker.utils import MEDIA_TYPES, Json, MockResponse, mock_error
+from aimocker.utils import MEDIA_TYPES, Json, MockResponse, mock_error, trim_media_files
 
 
 # 新增模型：在 mocks/ 下添加 <name>.py 并在此注册
@@ -53,6 +55,13 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     """创建应用实例。"""
     cfg = cfg or settings
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        """服务启动时清理超出上限的媒体文件与缓存条目。"""
+        trim_media_files(media_dir(cfg=cfg), cfg.media_limit)
+        MediaCache(cfg.cache_limit).trim_all()
+        yield
+
     app = FastAPI(
         title="aimocker",
         version=__version__,
@@ -60,6 +69,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         docs_url=None if cfg.disable_docs else "/docs",
         redoc_url=None,
         openapi_url=None if cfg.disable_docs else "/openapi.json",
+        lifespan=lifespan,
     )
     app.state.settings = cfg
 
