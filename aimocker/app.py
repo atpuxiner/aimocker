@@ -23,7 +23,7 @@ from aimocker.cache import MediaCache
 from aimocker.config import Settings, app_db, media_dir, settings
 from aimocker.logging import client_ip_var, logger, request_id_var
 from aimocker.mocks import audio, image, text, video
-from aimocker.utils import MEDIA_TYPES, Json, MockResponse, mock_error, trim_media_files
+from aimocker.utils import MEDIA_TYPES, MEDIA_URL_PREFIX, Json, MockResponse, mock_error, trim_media_files
 from aimocker.video_store import recover_jobs
 
 
@@ -139,7 +139,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     for builder in MODEL_BUILDERS.values():
         app.include_router(builder(cfg))
 
-    @app.get("/media/{name:path}")
+    @app.get(f"{MEDIA_URL_PREFIX}/{{name:path}}")
     async def media(name: str) -> Response:
         root = media_dir(cfg=cfg).resolve()
         fp = (root / name).resolve()

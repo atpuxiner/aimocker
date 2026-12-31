@@ -67,7 +67,7 @@ _ENDPOINTS_HELP = (
     "  Image POST /v1/images/generations  returns b64_json (png / jpg / jpeg / bmp / tiff / tif / webp / gif), url optional\n"
     "  Audio POST /v1/audio/speech        returns audio bytes (mp3 / opus / aac / flac / wav / pcm), url optional\n"
     "  Video POST /v1/videos              creates async video job (mp4 / webm / mov); GET /v1/videos[/{id}[/content]], DELETE /v1/videos/{id}\n"
-    "  Misc  GET /media/{name:path}, GET /health, GET /docs, GET /openapi.json (disable with --disable-docs)\n"
+    "  Misc  GET /v1/media/{name:path} (API key protected like /v1), GET /health, GET /docs, GET /openapi.json (disable with --disable-docs)\n"
     "  Model any model name is accepted and echoed back; omit it to use a mock-* default\n"
     "\n"
     "\b\n"

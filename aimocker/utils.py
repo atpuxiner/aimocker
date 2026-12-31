@@ -227,6 +227,12 @@ def mock_data_uri(value: object) -> tuple[bytes, str] | None:
 
 
 _MEDIA_LOCK = threading.Lock()
+MEDIA_URL_PREFIX = "/v1/media"
+
+
+def media_url(base_url: str, rel: str) -> str:
+    """生成受 API Key 保护的媒体下载地址。"""
+    return f"{base_url.rstrip('/')}{MEDIA_URL_PREFIX}/{rel}"
 
 
 def media_rel_path(prefix: str, ext: str) -> str:
@@ -295,7 +301,7 @@ def mock_save_media(
     rel = media_rel_path(prefix, ext)
     with open(media_file_path(media_dir, rel), "wb") as f:
         f.write(raw)
-    return rel, f"{base_url}/media/{rel}", mime, base64.b64encode(raw).decode("ascii")
+    return rel, media_url(base_url, rel), mime, base64.b64encode(raw).decode("ascii")
 
 
 # OpenAI 状态码默认 (error.type, error.code)

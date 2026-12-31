@@ -23,7 +23,7 @@ aimocker start --api-key sk-test           # Enable authentication
 aimocker status / stop / restart           # Manage background services (--port to select an instance)
 ```
 
-- Auth: no API key by default; with `--api-key` / `AIMOCKER_API_KEY`, `/v1/*` requires `Authorization: Bearer <key>` (`/v1/messages` also accepts `x-api-key`), otherwise 401.
+- Auth: no API key by default; with `--api-key` / `AIMOCKER_API_KEY`, `/v1/*` requires `Authorization: Bearer <key>` or `x-api-key: <key>`, otherwise 401.
 - `start` / `restart` forward aimocker and uvicorn options; `python -m aimocker start` and `uvicorn aimocker.app:app` also work.
 - Data dir: defaults to the platform user data directory, with PID, logs, media and task database separated per port; generated audio/video cache is fixed under the default data directory's `cache/` and shared across ports and custom data dirs. Override the data dir with `--data-dir` or `AIMOCKER_DATA_DIR`.
 - `status` / `stop` / `restart` default to port `8900` (or `AIMOCKER_PORT`); use `--port` for other instances. `restart` replays the saved startup spec and overrides only the options passed on the command line; the launch environment and working directory are preserved (`--update-env` refreshes the environment).
@@ -50,7 +50,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 
 - Model: any `model` name is accepted and echoed back; omit it to use a `mock-*` default.
 - Video lifecycle: `POST /v1/videos` returns a job object with `status` (`queued` / `in_progress` / `completed` / `failed`) and `progress`; poll `GET /v1/videos/{id}`, list via `GET /v1/videos`, delete via `DELETE /v1/videos/{id}`. Jobs are stored in the instance data directory and survive service restarts; jobs still unfinished at restart are marked `failed`.
-- Utility routes: `GET /media/{name:path}` (media download), `GET /health`, `GET /docs`, `GET /openapi.json`; disable docs with `--disable-docs` or `AIMOCKER_DISABLE_DOCS=1`.
+- Utility routes: `GET /v1/media/{name:path}` (media download, protected by the same API key as `/v1/*`), `GET /health`, `GET /docs`, `GET /openapi.json`; disable docs with `--disable-docs` or `AIMOCKER_DISABLE_DOCS=1`.
 
 ## Output Config
 
@@ -65,7 +65,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 
 - Priority: request `output_config` > startup defaults > built-in defaults; standard fields `n` (image count 1-10), `size` (`WxH` for image/video), `seconds` / `duration` (video duration), `voice` (audio) override the matching defaults; top-level `response_format` overrides `output_config.response_format` for image (`b64_json` / `url`) and `output_config.format` for audio (`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`, also `url` / `bytes` for `response_format`).
 - Startup defaults: pass `--text-config` / `--image-config` / `--audio-config` / `--video-config` (JSON strings) to `start` / `restart`, or set `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`. Example: `aimocker start --image-config '{"format": "webp", "width": 256}'`.
-- Default output: image returns inline `b64_json`, audio returns audio bytes, and video is generated in the background and downloaded via `GET /v1/videos/{id}/content`; set `output_config.response_format=url` (or top-level `response_format=url`) for image/audio to get a JSON `url` served from `/media`. Audio responses include `X-Audio-Duration-Ms`, video creation/content responses include `X-Video-Duration-Ms`.
+- Default output: image returns inline `b64_json`, audio returns audio bytes, and video is generated in the background and downloaded via `GET /v1/videos/{id}/content`; set `output_config.response_format=url` (or top-level `response_format=url`) for image/audio to get a JSON `url` served from `/v1/media`. Audio responses include `X-Audio-Duration-Ms`, video creation/content responses include `X-Video-Duration-Ms`.
 - Cache: video and mp3 / opus / aac / flac audio are cached by generation parameters under the default data directory's `cache/` (shared across ports and custom data dirs); reaching `--cache-limit` / `AIMOCKER_CACHE_LIMIT` (range 100-10000, default 200 per type — video and audio each) removes the oldest half; identical parameters reuse the cached media, while image, wav and pcm are generated on demand.
 - Media limits: media files are stored flat under `<data_dir>/<port>/media/`; reaching `--media-limit` / `AIMOCKER_MEDIA_LIMIT` (range 100-10000, default 2000 per instance) removes the oldest half.
 - Example request: `{"prompt": "A cat", "output_config": {"format": "webp"}}`.

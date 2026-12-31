@@ -19,6 +19,7 @@ from aimocker.utils import (
     estimate_tokens,
     media_file_path,
     media_rel_path,
+    media_url,
     mock_data_uri,
     mock_text,
     merge_output,
@@ -86,7 +87,7 @@ class ImageMock(BaseMock[list[Json]]):
                 rel = media_rel_path("img", ext)
                 with open(media_file_path(self.ensure_media_dir(), rel), "wb") as f:
                     f.write(raw)
-                item["url"] = f"{base_url}/media/{rel}"
+                item["url"] = media_url(base_url, rel)
             items.append(item)
         if resp_fmt == "url":
             self.trim_media()

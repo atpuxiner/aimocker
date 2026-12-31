@@ -78,7 +78,7 @@ ROUTES = {
     "/v1/videos",
     "/v1/videos/{video_id}",
     "/v1/videos/{video_id}/content",
-    "/media/{name}",
+    "/v1/media/{name}",
     "/health",
 }
 PRESENT = object()  # expect.json 中表示该字段存在（值可为任意，含 None）
@@ -940,11 +940,11 @@ CASES: list[dict[str, Any]] = [
     },
     # --- 媒体下载与路径穿越 ---
     {
-        "title": "GET /media 不存在",
-        "url": "/media/not-exist.png",
+        "title": "GET /v1/media 不存在",
+        "url": "/v1/media/not-exist.png",
         "expect": {"status": 404, "json": {"error": "not found"}},
     },
-    {"title": "GET /media 路径穿越应 404", "url": "/media/%2e%2e/aimocker.pid", "expect": {"status": 404}},
+    {"title": "GET /v1/media 路径穿越应 404", "url": "/v1/media/%2e%2e/aimocker.pid", "expect": {"status": 404}},
     # --- 音频接口 ---
     {
         "title": "POST /v1/audio/speech — 默认 mp3",
@@ -1291,16 +1291,53 @@ def test_no_docs(no_docs_client: Client) -> None:
 
 
 def test_custom_settings_media_isolation(tmp_path: Path) -> None:
-    """create_app(cfg) 生成的媒体应从同一 cfg 的 /media 路由下载。"""
+    """create_app(cfg) 生成的媒体应从同一 cfg 的 /v1/media 路由下载。"""
     cfg = Settings(data_dir=str(tmp_path / "custom"), port=18998)
     with TestClient(create_app(cfg)) as client:
         r = client.post("/v1/images/generations", json={"prompt": "cat", "response_format": "url"})
         check(r.status_code == 200, f"图片请求异常：{r.status_code} {r.text[:200]}")
         url = r.json()["data"][0]["url"]
-        check("/media/" in url, f"媒体链接异常：{url}")
+        check("/v1/media/" in url, f"媒体链接异常：{url}")
         m = client.get(url)
-        check(m.status_code == 200 and m.content.startswith(b"\x89PNG"), "自定义 data_dir 下 /media 下载失败")
+        check(m.status_code == 200 and m.content.startswith(b"\x89PNG"), "自定义 data_dir 下 /v1/media 下载失败")
     check((tmp_path / "custom" / "18998" / "media").is_dir(), "未使用自定义媒体目录")
+
+
+def test_media_requires_api_key(tmp_path: Path) -> None:
+    """/v1/media 与视频等 /v1/* 接口共用同一套 API Key 校验。"""
+    cfg = Settings(data_dir=str(tmp_path / "key-media"), port=18995, api_key="sk-media")
+    headers = {"Authorization": "Bearer sk-media"}
+    with TestClient(create_app(cfg)) as client:
+        r = client.post(
+            "/v1/images/generations",
+            json={"prompt": "cat", "response_format": "url"},
+            headers=headers,
+        )
+        check(r.status_code == 200, f"图片请求异常：{r.status_code} {r.text[:200]}")
+        url = r.json()["data"][0]["url"]
+        check("/v1/media/" in url, f"媒体链接异常：{url}")
+        check(client.get(url).status_code == 401, "/v1/media 未携带 API Key 应 401")
+        check(
+            client.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401,
+            "/v1/media 错误 API Key 应 401",
+        )
+        m = client.get(url, headers=headers)
+        check(m.status_code == 200 and m.content.startswith(b"\x89PNG"), "携带 API Key 后 /v1/media 应可下载")
+        m2 = client.get(url, headers={"x-api-key": "sk-media"})
+        check(m2.status_code == 200, "x-api-key 也应可下载 /v1/media")
+        check(
+            client.get(url.replace("/v1/media/", "/media/"), headers=headers).status_code == 404, "旧 /media 路径应 404"
+        )
+        check(client.get("/v1/media/not-exist.png", headers=headers).status_code == 404, "不存在的媒体应 404")
+
+
+def test_video_store_pid_alive() -> None:
+    """任务恢复用的进程存活判断：当前进程为真，不存在进程为假。"""
+    from aimocker.video_store import _pid_alive
+
+    assert _pid_alive(os.getpid()) is True
+    assert _pid_alive(2**30) is False
+    assert _pid_alive(0) is False
 
 
 def test_video_generation_cancel_cleans_file(tmp_path: Path) -> None:

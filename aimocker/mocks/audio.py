@@ -19,6 +19,7 @@ from aimocker.utils import (
     media_file_path,
     media_read_bytes,
     media_rel_path,
+    media_url,
     merge_output,
     mock_text,
     no_window_kwargs,
@@ -188,7 +189,7 @@ def create_router(cfg: Settings) -> APIRouter:
                 f.write(audio)
             mock.trim_media()
             return JSONResponse(
-                content={"url": f"{base_url}/media/{rel}", "duration_ms": duration_ms},
+                content={"url": media_url(base_url, rel), "duration_ms": duration_ms},
                 headers=headers,
                 status_code=status,
             )
