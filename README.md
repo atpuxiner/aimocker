@@ -58,10 +58,10 @@ aimocker status / stop / restart           # Manage background services (--port 
 
 | Endpoint | Available fields (defaults) |
 | -------- | --------------------------- |
-| Text  | `chars`(300), `lang`(`zh`/`en`, default `en`), `sse_chunk_size`(6) |
-| Image | `width`(512), `height`(512), `format`(`png`), `response_format`(`b64_json`/`url`, default `b64_json`) |
-| Audio | `sample_rate`(24000), `seconds`(3.0), `format`(`mp3`), `response_format`(`bytes`/`url`, default `bytes`) |
-| Video | `width`(320), `height`(240), `fps`(12), `frames`(36), `format`(`mp4`) |
+| Text  | `chars`(500), `lang`(`zh`/`en`, default `en`), `sse_chunk_size`(6) |
+| Image | `width`(1024), `height`(1024), `format`(`png`), `response_format`(`b64_json`/`url`, default `b64_json`) |
+| Audio | `sample_rate`(24000), `seconds`(5.0), `format`(`mp3`), `response_format`(`bytes`/`url`, default `bytes`) |
+| Video | `width`(1280), `height`(720), `fps`(24), `frames`(120), `format`(`mp4`) |
 
 - Priority: request `output_config` > startup defaults > built-in defaults; standard fields `n` (image count 1-10), `size` (`WxH` for image/video), `seconds` / `duration` (video duration), `voice` (audio) override the matching defaults; top-level `response_format` overrides `output_config.response_format` for image (`b64_json` / `url`) and `output_config.format` for audio (`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`, also `url` / `bytes` for `response_format`).
 - Startup defaults: pass `--text-config` / `--image-config` / `--audio-config` / `--video-config` (JSON strings) to `start` / `restart`, or set `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`. Example: `aimocker start --image-config '{"format": "webp", "width": 256}'`.

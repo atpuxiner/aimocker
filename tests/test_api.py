@@ -28,8 +28,9 @@ from PIL import Image
 
 from aimocker.app import create_app
 from aimocker.cache import CACHE_LIMIT, MediaCache
-from aimocker.config import Settings, cache_dir, media_dir
+from aimocker.config import AudioConfig, ImageConfig, Settings, TextConfig, VideoConfig, cache_dir, media_dir
 from aimocker.mocks.audio import AudioMock
+from aimocker.mocks.text import TextMock
 from aimocker.mocks.video import VideoMock, _GenerationCancelled
 from aimocker.utils import no_window_kwargs, random_color
 
@@ -517,10 +518,10 @@ def check_video_job(
     payload: dict[str, Any],
     *,
     seconds: str,
-    size: str = "320x240",
+    size: str = "1280x720",
     media_type: str = "video/mp4",
     magic: bytes | tuple[bytes, ...] = b"ftyp",
-    duration_ms: str = "3000",
+    duration_ms: str = "5000",
     status_code: int = 200,
     download: bool = True,
     expect_content: bytes | None = None,
@@ -692,32 +693,32 @@ CASES: list[dict[str, Any]] = [
     },
     # --- 默认生成参数 ---
     {
-        "title": "默认参数 — 文本 300 字",
+        "title": "默认参数 — 文本 500 字",
         "url": "/v1/chat/completions",
         "payload": {"messages": [{"role": "user", "content": "测试"}]},
-        "expect": {"json": {"choices.0.message.content": is_len(300)}},
-        "detail": "300 字",
+        "expect": {"json": {"choices.0.message.content": is_len(500)}},
+        "detail": "500 字",
     },
     {
-        "title": "默认参数 — 图片 512x512(png)",
+        "title": "默认参数 — 图片 1024x1024(png)",
         "url": "/v1/images/generations",
         "payload": {"prompt": "一只猫"},
         "expect": {"json": {"data.0.b64_json": PRESENT}},
-        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
-        "detail": "512x512 png b64_json",
+        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (1024, 1024)},
+        "detail": "1024x1024 png b64_json",
     },
     {
-        "title": "默认参数 — 音频 3s(mp3)",
+        "title": "默认参数 — 音频 5s(mp3)",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试"},
-        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "5000"}},
         "raw_media": {"content_type": "audio/mpeg", "min_len": 100},
-        "detail": "3s mp3 bytes",
+        "detail": "5s mp3 bytes",
     },
     {
-        "title": "默认参数 — 视频 3s(mp4)",
+        "title": "默认参数 — 视频 5s(mp4)",
         "url": "/v1/videos",
-        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="3", duration_ms="3000"),
+        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="5", duration_ms="5000"),
     },
     # --- output_config 请求级覆盖 ---
     {
@@ -764,7 +765,7 @@ CASES: list[dict[str, Any]] = [
         "title": "output_config — 音频 url 模式",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试", "output_config": {"response_format": "url"}},
-        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 5000}},
         "media": {"content_type": "audio/mpeg", "min_len": 100},
     },
     {
@@ -892,7 +893,7 @@ CASES: list[dict[str, Any]] = [
         "url": "/v1/images/generations",
         "payload": {"prompt": "一只猫"},
         "expect": {"json": {"data.0.b64_json": PRESENT}},
-        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (512, 512)},
+        "media": {"path": "data.0.b64_json", "magic": IMAGE_FORMATS["png"][1], "size": (1024, 1024)},
         "detail": "default=png b64_json",
     },
     *_image_format_cases(),
@@ -923,7 +924,7 @@ CASES: list[dict[str, Any]] = [
             "output_config": {"format": "webp", "response_format": "b64_json"},
         },
         "expect": {"json": {"data.0.url": ends_with(".webp")}},
-        "media": {"content_type": "image/webp", "magic": IMAGE_FORMATS["webp"][1], "size": (512, 512)},
+        "media": {"content_type": "image/webp", "magic": IMAGE_FORMATS["webp"][1], "size": (1024, 1024)},
     },
     # --- 媒体下载与路径穿越 ---
     {
@@ -937,7 +938,7 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/audio/speech — 默认 mp3",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试"},
-        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "body_prefix": (b"ID3", b"\xff\xfb")},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "5000"}, "body_prefix": (b"ID3", b"\xff\xfb")},
         "raw_media": {"content_type": "audio/mpeg", "min_len": 100},
         "detail": "default=mp3 bytes",
     },
@@ -946,7 +947,7 @@ CASES: list[dict[str, Any]] = [
         "title": "POST /v1/audio/speech — url 模式",
         "url": "/v1/audio/speech",
         "payload": {"input": "测试", "output_config": {"response_format": "url"}},
-        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 3000}},
+        "expect": {"json": {"url": ends_with(".mp3"), "duration_ms": 5000}},
         "media": {"content_type": "audio/mpeg", "min_len": 100},
     },
     *[
@@ -970,7 +971,7 @@ CASES: list[dict[str, Any]] = [
     {
         "title": "POST /v1/videos — 默认 mp4",
         "url": "/v1/videos",
-        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="3", duration_ms="3000"),
+        "run": lambda c, s: check_video_job(c, {"prompt": "一只猫"}, seconds="5", duration_ms="5000"),
     },
     *_video_format_cases(),
     {
@@ -1149,7 +1150,7 @@ CASES: list[dict[str, Any]] = [
             "output_config": {"response_format": "url"},
             "mock_response": {"content": "https://example.com/a.mp3"},
         },
-        "expect": {"headers": {"X-Audio-Duration-Ms": "3000"}, "json": {"url": "https://example.com/a.mp3"}},
+        "expect": {"headers": {"X-Audio-Duration-Ms": "5000"}, "json": {"url": "https://example.com/a.mp3"}},
     },
     {
         "title": "mock_response — 视频内容与自定义状态码",
@@ -1157,7 +1158,7 @@ CASES: list[dict[str, Any]] = [
         "run": lambda c, s: check_video_job(
             c,
             {"prompt": "推进", "mock_response": {"content": "https://example.com/a.mp4", "status_code": 201}},
-            seconds="3",
+            seconds="5",
             status_code=201,
             download=False,
             expect_content=b"https://example.com/a.mp4",
@@ -1442,3 +1443,50 @@ def test_random_color() -> None:
     colors = {random_color() for _ in range(16)}
     check(all(len(c) == 3 and all(0 <= v <= 255 for v in c) for c in colors), "随机颜色非法")
     check(len(colors) > 1, "随机颜色不应固定")
+
+
+def test_text_first_char(monkeypatch: pytest.MonkeyPatch) -> None:
+    """文本首字符应为中文或英文字母，不能是标点或空白。"""
+    cfg = Settings()
+    mock = TextMock(cfg)
+
+    def assert_first(lang: str, chars: int) -> None:
+        out = cfg.text_config.model_copy(update={"lang": lang, "chars": chars})
+        text = mock.generate(out=out)
+        check(len(text) == chars, f"文本长度异常：{lang}/{chars}/{len(text)}")
+        first = text[0]
+        if lang == "zh":
+            check("\u4e00" <= first <= "\u9fff", f"中文首字符异常：{first!r}")
+        else:
+            check(first.isascii() and first.isalpha(), f"英文首字符异常：{first!r}")
+
+    for lang in ("zh", "en"):
+        for chars in (1, 2, 500):
+            for _ in range(200):
+                assert_first(lang, chars)
+    for lang in ("zh", "en"):
+        for forced in (0.90, 0.99):
+            monkeypatch.setattr("aimocker.mocks.text.random.random", lambda forced=forced: forced)
+            assert_first(lang, 20)
+
+
+def test_default_output_configs() -> None:
+    """默认输出参数应与文档一致，视频默认 5 秒。"""
+    text = TextConfig()
+    check((text.chars, text.lang, text.sse_chunk_size) == (500, "en", 6), "文本默认参数异常")
+    image = ImageConfig()
+    check(
+        (image.width, image.height, image.format, image.response_format) == (1024, 1024, "png", "b64_json"),
+        "图片默认参数异常",
+    )
+    audio = AudioConfig()
+    check(
+        (audio.sample_rate, audio.seconds, audio.format, audio.response_format) == (24000, 5.0, "mp3", "bytes"),
+        "音频默认参数异常",
+    )
+    video = VideoConfig()
+    check(
+        (video.width, video.height, video.fps, video.frames, video.format) == (1280, 720, 24, 120, "mp4"),
+        "视频默认参数异常",
+    )
+    check(video.frames / video.fps == 5.0, "视频默认时长应为 5 秒")

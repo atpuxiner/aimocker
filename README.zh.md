@@ -58,10 +58,10 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 | 接口 | 可用字段（默认值）                                                                                                  |
 | ---- | ------------------------------------------------------------------------------------------------------------------- |
-| 文本 | `chars`(300)、`lang`(`zh`/`en`，默认 `en`)、`sse_chunk_size`(6)                                                     |
-| 图片 | `width`(512)、`height`(512)、`format`(`png`)、`response_format`(`b64_json`/`url`，默认 `b64_json`)                  |
-| 音频 | `sample_rate`(24000)、`seconds`(3.0)、`format`(`mp3`)、`response_format`(`bytes`/`url`，默认 `bytes`)             |
-| 视频 | `width`(320)、`height`(240)、`fps`(12)、`frames`(36)、`format`(`mp4`)                                             |
+| 文本 | `chars`(500)、`lang`(`zh`/`en`，默认 `en`)、`sse_chunk_size`(6)                                                     |
+| 图片 | `width`(1024)、`height`(1024)、`format`(`png`)、`response_format`(`b64_json`/`url`，默认 `b64_json`)                |
+| 音频 | `sample_rate`(24000)、`seconds`(5.0)、`format`(`mp3`)、`response_format`(`bytes`/`url`，默认 `bytes`)               |
+| 视频 | `width`(1280)、`height`(720)、`fps`(24)、`frames`(120)、`format`(`mp4`)                                              |
 
 - 优先级：请求体 `output_config` > 启动默认配置 > 内置默认值；标准字段 `n`（图片张数 1-10）、`size`（图片/视频 `WxH`）、`seconds` / `duration`（视频时长）、`voice`（音频）可覆盖对应默认值；顶层 `response_format` 可覆盖图片的 `output_config.response_format`（`b64_json` / `url`）和音频的 `output_config.format`（`mp3` / `opus` / `aac` / `flac` / `wav` / `pcm`，也支持 `url` / `bytes` 设置 `response_format`）。
 - 启动默认配置：`start` / `restart` 传 `--text-config` / `--image-config` / `--audio-config` / `--video-config`（JSON 字符串），或设 `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`。例：`aimocker start --image-config '{"format": "webp", "width": 256}'`。

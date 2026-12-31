@@ -564,7 +564,7 @@ class TextMock(BaseMock[str]):
     """文本生成器。"""
 
     def generate(self, *, out: TextConfig | None = None) -> str:
-        """按 chars / lang 生成模拟文本。"""
+        """按 chars / lang 生成模拟文本，首字符固定为中文或英文字母。"""
         cfg = out or self.cfg.text_config
         chars = cfg.chars
         lang = cfg.lang
@@ -572,8 +572,9 @@ class TextMock(BaseMock[str]):
         total = 0
         while total < chars:
             r = random.random()
+            first = not pieces
             if lang == "en":
-                if r < 0.86:
+                if first or r < 0.86:
                     piece = self._en_phrase()
                 elif r < 0.97:
                     if pieces and pieces[-1].endswith(" "):
@@ -584,7 +585,7 @@ class TextMock(BaseMock[str]):
                 else:
                     piece = "\n"
             else:
-                if r < 0.88:
+                if first or r < 0.88:
                     piece = self._zh_phrase()
                 elif r < 0.97:
                     piece = random.choice(PUNCT_ZH)

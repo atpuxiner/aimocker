@@ -68,7 +68,7 @@ def daemon_log_file(port: int | None = None, cfg: Settings | None = None) -> Pat
 class TextConfig(BaseModel):
     """文本输出默认参数。"""
 
-    chars: Annotated[int, Field(ge=1)] = 300
+    chars: Annotated[int, Field(ge=1)] = 500
     lang: Literal["zh", "en"] = "en"
     sse_chunk_size: Annotated[int, Field(ge=1)] = 6
 
@@ -76,8 +76,8 @@ class TextConfig(BaseModel):
 class ImageConfig(BaseModel):
     """图片输出默认参数。"""
 
-    width: Annotated[int, Field(ge=1)] = 512
-    height: Annotated[int, Field(ge=1)] = 512
+    width: Annotated[int, Field(ge=1)] = 1024
+    height: Annotated[int, Field(ge=1)] = 1024
     format: Literal["jpg", "jpeg", "png", "bmp", "tiff", "tif", "webp", "gif"] = "png"
     response_format: Literal["b64_json", "url"] = "b64_json"
 
@@ -86,7 +86,7 @@ class AudioConfig(BaseModel):
     """音频输出默认参数。"""
 
     sample_rate: Annotated[int, Field(ge=1)] = 24000
-    seconds: Annotated[float, Field(gt=0)] = 3.0
+    seconds: Annotated[float, Field(gt=0)] = 5.0
     format: Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] = "mp3"
     response_format: Literal["url", "bytes"] = "bytes"
 
@@ -94,10 +94,10 @@ class AudioConfig(BaseModel):
 class VideoConfig(BaseModel):
     """视频输出默认参数。"""
 
-    width: Annotated[int, Field(ge=1)] = 320
-    height: Annotated[int, Field(ge=1)] = 240
-    fps: Annotated[int, Field(ge=1)] = 12
-    frames: Annotated[int, Field(ge=1)] = 36
+    width: Annotated[int, Field(ge=1)] = 1280
+    height: Annotated[int, Field(ge=1)] = 720
+    fps: Annotated[int, Field(ge=1)] = 24
+    frames: Annotated[int, Field(ge=1)] = 120
     format: Literal["mp4", "webm", "mov"] = "mp4"
 
 
