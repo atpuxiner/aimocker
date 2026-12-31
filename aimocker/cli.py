@@ -481,10 +481,19 @@ def _write_pid_file(fd: int, data: dict[str, Any]) -> None:
     os.fsync(fd)
 
 
+def _restrict_permissions(path: Path, mode: int) -> None:
+    """POSIX 下收紧状态文件/目录权限；Windows 依赖用户目录 ACL。"""
+    if sys.platform == "win32":
+        return
+    with suppress(OSError):
+        os.chmod(path, mode)
+
+
 @contextmanager
 def _pid_lock(path: Path, timeout: float = 5.0):
     """直接加在端口 PID 文件上的进程间锁，串行化该端口的 start/stop/restart。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    _restrict_permissions(path.parent, 0o700)
     if sys.platform == "win32":
         import msvcrt
 
@@ -514,6 +523,7 @@ def _pid_lock(path: Path, timeout: float = 5.0):
         import fcntl
 
         with open(path, "a+") as fp:
+            _restrict_permissions(path, 0o600)
             fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
             try:
                 yield fp.fileno()
@@ -759,9 +769,19 @@ def _read_snapshot(port: int) -> dict[str, Any] | None:
 def _write_snapshot(port: int, data: dict[str, Any]) -> None:
     path = snapshot_file(port)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _restrict_permissions(path.parent, 0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            _restrict_permissions(tmp, 0o600)
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
+    finally:
+        with suppress(OSError):
+            tmp.unlink()
 
 
 def _snapshot_from_active(active: dict[str, Any]) -> dict[str, Any]:

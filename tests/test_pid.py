@@ -391,6 +391,42 @@ def test_spawn_daemon_writes_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert snapshot["cwd"] == os.getcwd()
 
 
+def test_state_files_have_private_permissions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """POSIX 下 PID 文件与启动快照仅当前用户可读写，实例目录仅当前用户可进入。"""
+    import stat
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX permissions only")
+    from aimocker import config
+
+    monkeypatch.setattr(config, "DEFAULT_DATA_DIR", tmp_path / "default")
+    cli._write_snapshot(8900, {"version": 1, "args": [], "env": {"AIMOCKER_TEST": "1"}})
+    pid_path = config.pid_file(8900)
+    with cli._pid_lock(pid_path) as fd:
+        cli._write_pid_file(fd, {"pid": 123})
+    snapshot_path = config.snapshot_file(8900)
+    assert stat.S_IMODE(snapshot_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(pid_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(snapshot_path.parent.stat().st_mode) == 0o700
+
+    # 旧版本遗留的宽松权限在下次管理操作/写快照时会被收紧
+    old_dir = config.pid_file(8901).parent
+    old_dir.mkdir(parents=True)
+    os.chmod(old_dir, 0o755)
+    old_pid = config.pid_file(8901)
+    old_pid.write_text("", encoding="utf-8")
+    os.chmod(old_pid, 0o644)
+    old_snapshot = config.snapshot_file(8901)
+    old_snapshot.write_text('{"version": 1, "args": []}', encoding="utf-8")
+    os.chmod(old_snapshot, 0o644)
+    with cli._pid_lock(old_pid):
+        pass
+    cli._write_snapshot(8901, {"version": 1, "args": []})
+    assert stat.S_IMODE(old_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(old_pid.stat().st_mode) == 0o600
+    assert stat.S_IMODE(old_snapshot.stat().st_mode) == 0o600
+
+
 def test_rotating_file_stream_rotates_and_caps_backups(tmp_path: Path) -> None:
     path = tmp_path / "aimocker.log"
     stream = cli._RotatingFileStream(path, max_bytes=10, backup_count=2)
