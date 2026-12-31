@@ -25,8 +25,8 @@ aimocker status / stop / restart           # Manage background services (--port 
 
 - Auth: no API key by default; with `--api-key` / `AIMOCKER_API_KEY`, `/v1/*` requires `Authorization: Bearer <key>` (`/v1/messages` also accepts `x-api-key`), otherwise 401.
 - `start` / `restart` forward aimocker and uvicorn options; `python -m aimocker start` and `uvicorn aimocker.app:app` also work.
-- Data dir: defaults to the platform user data directory, with PID, logs and media separated per port; generated audio/video cache is fixed under the default data directory's `cache/` and shared across ports and custom data dirs. Override the data dir with `--data-dir` or `AIMOCKER_DATA_DIR`.
-- `status` / `stop` / `restart` default to port `8900` (or `AIMOCKER_PORT`); use `--port` for other instances.
+- Data dir: defaults to the platform user data directory, with PID, logs, media and task database separated per port; generated audio/video cache is fixed under the default data directory's `cache/` and shared across ports and custom data dirs. Override the data dir with `--data-dir` or `AIMOCKER_DATA_DIR`.
+- `status` / `stop` / `restart` default to port `8900` (or `AIMOCKER_PORT`); use `--port` for other instances. `restart` replays the saved startup spec and overrides only the options passed on the command line; the launch environment and working directory are preserved (`--update-env` refreshes the environment).
 
 ### Configuration
 
@@ -36,7 +36,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 - Environment variables (also readable from `.env.aimocker` in the working directory): `AIMOCKER_HOST`, `AIMOCKER_PORT`, `AIMOCKER_API_KEY`, `AIMOCKER_DISABLE_DOCS`, `AIMOCKER_LOG_LEVEL`, `AIMOCKER_DATA_DIR`, `AIMOCKER_CACHE_LIMIT`, `AIMOCKER_MEDIA_LIMIT`, `AIMOCKER_TEXT_CONFIG`, `AIMOCKER_IMAGE_CONFIG`, `AIMOCKER_AUDIO_CONFIG`, `AIMOCKER_VIDEO_CONFIG`
 - Priority: CLI > environment variables > `.env.aimocker` > defaults
 
-`start` also accepts `-d` / `--force` / `--wait`; `restart` also accepts `--wait` / `--timeout`.
+`start` also accepts `-d` / `--force` / `--wait`; `restart` also accepts `--wait` / `--timeout` / `--update-env`.
 
 ## Endpoints
 
@@ -49,7 +49,7 @@ aimocker status / stop / restart           # Manage background services (--port 
 | Video | `POST /v1/videos`             | Creates an async video job (mp4 / webm / mov); download via `GET /v1/videos/{id}/content` |
 
 - Model: any `model` name is accepted and echoed back; omit it to use a `mock-*` default.
-- Video lifecycle: `POST /v1/videos` returns a job object with `status` (`queued` / `in_progress` / `completed` / `failed`) and `progress`; poll `GET /v1/videos/{id}`, list via `GET /v1/videos`, delete via `DELETE /v1/videos/{id}`.
+- Video lifecycle: `POST /v1/videos` returns a job object with `status` (`queued` / `in_progress` / `completed` / `failed`) and `progress`; poll `GET /v1/videos/{id}`, list via `GET /v1/videos`, delete via `DELETE /v1/videos/{id}`. Jobs are stored in the instance data directory and survive service restarts; jobs still unfinished at restart are marked `failed`.
 - Utility routes: `GET /media/{name:path}` (media download), `GET /health`, `GET /docs`, `GET /openapi.json`; disable docs with `--disable-docs` or `AIMOCKER_DISABLE_DOCS=1`.
 
 ## Output Config

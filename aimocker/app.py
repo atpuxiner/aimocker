@@ -20,10 +20,11 @@ from uuid_utils import uuid7
 
 from aimocker import __version__
 from aimocker.cache import MediaCache
-from aimocker.config import Settings, media_dir, settings
+from aimocker.config import Settings, app_db, media_dir, settings
 from aimocker.logging import client_ip_var, logger, request_id_var
 from aimocker.mocks import audio, image, text, video
 from aimocker.utils import MEDIA_TYPES, Json, MockResponse, mock_error, trim_media_files
+from aimocker.video_store import recover_jobs
 
 
 # 新增模型：在 mocks/ 下添加 <name>.py 并在此注册
@@ -57,9 +58,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        """服务启动时清理超出上限的媒体文件与缓存条目。"""
+        """服务启动时清理超出上限的媒体文件与缓存条目，并恢复视频任务状态。"""
         trim_media_files(media_dir(cfg=cfg), cfg.media_limit)
         MediaCache(cfg.cache_limit).trim_all()
+        recover_jobs(app_db(cfg=cfg), media_dir(cfg=cfg))
         yield
 
     app = FastAPI(

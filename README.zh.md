@@ -25,8 +25,8 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 
 - 认证：默认不校验 API Key；指定 `--api-key` / `AIMOCKER_API_KEY` 后，`/v1/*` 需携带 `Authorization: Bearer <key>`（`/v1/messages` 也支持 `x-api-key`），否则 401。
 - `start` / `restart` 透传 aimocker 与 uvicorn 参数；也支持 `python -m aimocker start`、`uvicorn aimocker.app:app`。
-- 数据目录：默认平台用户数据目录，各端口的 PID、日志与媒体文件按端口隔离；音视频生成缓存固定存放在平台默认数据目录的 `cache/` 下，不随 `--data-dir` 变化，跨端口与自定义数据目录共享。`start` / `restart` 可用 `--data-dir` 或 `AIMOCKER_DATA_DIR` 指定数据目录。
-- `status` / `stop` / `restart` 不指定端口时按默认端口 `8900`（或 `AIMOCKER_PORT`），`--port` 可指定实例。
+- 数据目录：默认平台用户数据目录，各端口的 PID、日志、媒体文件与任务数据库按端口隔离；音视频生成缓存固定存放在平台默认数据目录的 `cache/` 下，不随 `--data-dir` 变化，跨端口与自定义数据目录共享。`start` / `restart` 可用 `--data-dir` 或 `AIMOCKER_DATA_DIR` 指定数据目录。
+- `status` / `stop` / `restart` 不指定端口时按默认端口 `8900`（或 `AIMOCKER_PORT`），`--port` 可指定实例。`restart` 沿用上次保存的启动规格，仅用本次显式传入的参数覆盖对应项；启动环境与工作目录默认保留（`--update-env` 刷新环境）。
 
 ### 配置
 
@@ -36,7 +36,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 环境变量（也可写入执行命令时的工作目录 `.env.aimocker`）：`AIMOCKER_HOST`、`AIMOCKER_PORT`、`AIMOCKER_API_KEY`、`AIMOCKER_DISABLE_DOCS`、`AIMOCKER_LOG_LEVEL`、`AIMOCKER_DATA_DIR`、`AIMOCKER_CACHE_LIMIT`、`AIMOCKER_MEDIA_LIMIT`、`AIMOCKER_TEXT_CONFIG`、`AIMOCKER_IMAGE_CONFIG`、`AIMOCKER_AUDIO_CONFIG`、`AIMOCKER_VIDEO_CONFIG`
 - 优先级：命令行 > 环境变量 > `.env.aimocker` > 默认值
 
-`start` 另有 `-d` / `--force` / `--wait`，`restart` 另有 `--wait` / `--timeout`。
+`start` 另有 `-d` / `--force` / `--wait`，`restart` 另有 `--wait` / `--timeout` / `--update-env`。
 
 ## 接口
 
@@ -49,7 +49,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 | 视频 | `POST /v1/videos`             | 创建异步视频任务（mp4 / webm / mov），通过 `GET /v1/videos/{id}/content` 下载 |
 
 - 模型：`model` 可传任意名称并原样回显；不传时使用 `mock-*` 默认名。
-- 视频任务流程：`POST /v1/videos` 返回含 `status`（`queued` / `in_progress` / `completed` / `failed`）与 `progress` 的任务对象；`GET /v1/videos/{id}` 查询、`GET /v1/videos` 列表、`DELETE /v1/videos/{id}` 删除。
+- 视频任务流程：`POST /v1/videos` 返回含 `status`（`queued` / `in_progress` / `completed` / `failed`）与 `progress` 的任务对象；`GET /v1/videos/{id}` 查询、`GET /v1/videos` 列表、`DELETE /v1/videos/{id}` 删除。任务记录保存在实例数据目录，服务重启后仍可查询；重启时未完成的任务标记为 `failed`。
 - 辅助路由：`GET /media/{name:path}`（媒体下载）、`GET /health`、`GET /docs`、`GET /openapi.json`；`--disable-docs` 或 `AIMOCKER_DISABLE_DOCS=1` 关闭文档。
 
 ## 输出配置

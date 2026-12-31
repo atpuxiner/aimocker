@@ -45,6 +45,7 @@ from aimocker.config import (
     data_dir,
     pid_file,
     settings,
+    snapshot_file,
 )
 from aimocker.logging import init_logger
 
@@ -98,6 +99,7 @@ _ENDPOINTS_HELP = (
     "  aimocker status --port 8901 / stop --port 8901 / restart --port 8901\n"
     "  Without --port, start listens on 8900 and status / stop / restart operate on the 8900 daemon (AIMOCKER_PORT changes the default port)\n"
     "  PID file: <default data dir>/<port>/aimocker.pid (fixed location, independent of --data-dir, used by management commands)\n"
+    "  Startup spec: <default data dir>/<port>/aimocker.state.json (reused by restart; explicit options override only those fields)\n"
     "  Log files: <data_dir>/<port>/logs/{aimocker.log, access.log, error.log}\n"
     "  Data dir: <data_dir> (defaults to <default data dir>; logs and media live under <data_dir>/<port>/)\n"
     "  Cache dir: <default data dir>/cache (fixed location, independent of --data-dir; shared across ports; "
@@ -159,6 +161,11 @@ _TIMEOUT_OPTION = click.Option(
     show_default=True,
     help="Seconds to wait for the process to exit",
 )
+_UPDATE_ENV_OPTION = click.Option(
+    ["--update-env"],
+    is_flag=True,
+    help="Refresh the launch environment from the current shell instead of reusing the saved one",
+)
 
 _START_OPTIONS = [
     click.Option(["-d", "--daemon"], is_flag=True, help="Run in the background (write PID file and logs)"),
@@ -168,8 +175,8 @@ _START_OPTIONS = [
     _WAIT_OPTION,
     click.Option(["--force"], is_flag=True, help="Stop an existing instance before starting"),
 ]
-_RESTART_OPTIONS = [_WAIT_OPTION, _TIMEOUT_OPTION]
-_DAEMON_OPTIONS = [*_START_OPTIONS, _TIMEOUT_OPTION]
+_RESTART_OPTIONS = [_WAIT_OPTION, _TIMEOUT_OPTION, _UPDATE_ENV_OPTION]
+_DAEMON_OPTIONS = [*_START_OPTIONS, _TIMEOUT_OPTION, _UPDATE_ENV_OPTION]
 
 _DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024
 _DAEMON_LOG_BACKUPS = 5
@@ -386,6 +393,42 @@ _SERVER_PARAMS = [
     ),
     *_uvicorn_params(),
 ]
+
+_OPTION_LOOKUP: dict[str, click.Option] = {
+    opt: param
+    for param in _SERVER_PARAMS
+    if isinstance(param, click.Option)
+    for opt in (*param.opts, *param.secondary_opts)
+}
+
+
+def _server_arg_items(args: Sequence[str]) -> list[tuple[str | None, list[str]]]:
+    """按选项名切分启动参数，返回 (参数名, 原始 token)；未知项名为 None。"""
+    items: list[tuple[str | None, list[str]]] = []
+    i = 0
+    total = len(args)
+    while i < total:
+        arg = args[i]
+        opt, sep, _ = arg.partition("=")
+        param = _OPTION_LOOKUP.get(opt)
+        if param is None:
+            items.append((None, [arg]))
+            i += 1
+            continue
+        tokens = [arg]
+        i += 1
+        if not sep and not (param.is_flag or param.count):
+            for _ in range(param.nargs or 1):
+                if i < total:
+                    tokens.append(args[i])
+                    i += 1
+        items.append((param.name, tokens))
+    return items
+
+
+def _strip_named_options(args: Sequence[str], names: set[str]) -> list[str]:
+    """剔除指定名字的选项及其取值，保留其余参数顺序。"""
+    return [token for name, tokens in _server_arg_items(args) if name not in names for token in tokens]
 
 
 @click.group(
@@ -678,12 +721,85 @@ def _canonical_child_argv(argv: Sequence[str], data_dir: Path) -> list[str]:
     return [sys.executable, "-m", "aimocker", "start", "--foreground", "--data-dir", str(data_dir), *rest]
 
 
-def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_fd: int, wait: float) -> None:
+def _snapshot_args(child_argv: Sequence[str]) -> list[str]:
+    """从规范子进程命令中提取除 host/port/data-dir 外的启动参数。"""
+    rest = list(child_argv)
+    if rest and rest[0] == sys.executable:
+        rest = rest[1:]
+    while rest and rest[0] in ("-m", "aimocker", "start", "--foreground"):
+        rest.pop(0)
+    return _strip_named_options(rest, {"data_dir", "host", "port"})
+
+
+def _read_snapshot(port: int) -> dict[str, Any] | None:
+    path = snapshot_file(port)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    args = data.get("args")
+    if not (isinstance(args, list) and all(isinstance(item, str) for item in args)):
+        return None
+    env = data.get("env")
+    if env is not None and not (
+        isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        return None
+    for key in ("host", "data_dir", "cwd"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            return None
+    return data
+
+
+def _write_snapshot(port: int, data: dict[str, Any]) -> None:
+    path = snapshot_file(port)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _snapshot_from_active(active: dict[str, Any]) -> dict[str, Any]:
+    """兼容旧 PID 文件：从其 cmdline 与元数据还原启动规格。"""
+    cmdline = active.get("cmdline")
+    rest = list(cmdline) if isinstance(cmdline, list) else []
+    if rest and rest[0] == sys.executable:
+        rest = rest[1:]
+    while rest and rest[0] in ("-m", "aimocker", "start", "--foreground"):
+        rest.pop(0)
+    return {
+        "version": 1,
+        "host": active.get("host") if isinstance(active.get("host"), str) else settings.host,
+        "port": active.get("port") if type(active.get("port")) is int else settings.port,
+        "data_dir": active.get("data_dir") if isinstance(active.get("data_dir"), str) else "",
+        "args": _strip_named_options(rest, {"data_dir", "host", "port"}),
+        "env": None,
+        "cwd": None,
+    }
+
+
+def _spawn_daemon(
+    child_argv: Sequence[str],
+    *,
+    pid_file: Path,
+    port: int,
+    lock_fd: int,
+    wait: float,
+    env_base: dict[str, str] | None = None,
+    cwd: str | None = None,
+) -> None:
     child_argv = _canonical_child_argv(child_argv, data_dir())
     log_file = daemon_log_file(port)
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_offset = log_file.stat().st_size if log_file.exists() else 0
-    env = os.environ.copy()
+    env = dict(env_base) if env_base is not None else os.environ.copy()
+    snapshot_env = dict(env)
+    snapshot_env.pop(_DAEMON_LOG_ENV, None)
     env[_DAEMON_LOG_ENV] = str(log_file)
     pkg_root = Path(__file__).resolve().parent.parent
     site_packages = Path(sysconfig.get_paths()["purelib"]).resolve()
@@ -695,11 +811,12 @@ def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_
     if pkg_root != site_packages and site_packages not in pkg_root.parents:
         paths.insert(0, str(pkg_root))
     env["PYTHONPATH"] = os.pathsep.join(paths)
+    spawn_cwd = cwd if cwd and Path(cwd).is_dir() else os.getcwd()
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.STDOUT,
-        "cwd": os.getcwd(),
+        "cwd": spawn_cwd,
         "env": env,
         "close_fds": True,
     }
@@ -713,6 +830,20 @@ def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_
     proc = subprocess.Popen(child_argv, **popen_kwargs)
 
     host, actual_port = _resolve_host_port(child_argv)
+    started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    _write_snapshot(
+        actual_port,
+        {
+            "version": 1,
+            "host": host,
+            "port": actual_port,
+            "data_dir": str(data_dir()),
+            "args": _snapshot_args(child_argv),
+            "env": snapshot_env,
+            "cwd": spawn_cwd,
+            "saved_at": started_at,
+        },
+    )
     _write_pid_file(
         lock_fd,
         {
@@ -722,7 +853,7 @@ def _spawn_daemon(child_argv: Sequence[str], *, pid_file: Path, port: int, lock_
             "port": actual_port,
             "data_dir": str(data_dir()),
             "log_file": str(log_file),
-            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "started_at": started_at,
         },
     )
     _echo(f"started in background (PID {proc.pid})")
@@ -830,39 +961,72 @@ def _stop(timeout: float, port: int | None) -> None:
 
 
 def _restart(**kwargs: Any) -> None:
-    """重启后台服务；不传启动参数时沿用上次的配置。"""
+    """重启后台服务；显式参数按项覆盖上次启动规格，未传项沿用快照。"""
     explicit_dir = kwargs.pop("data_dir", None)
-    _apply_data_dir(explicit_dir)
-    port = kwargs.get("port") if _has_arg("--port") else None
-    target_port = port or settings.port
+    update_env = kwargs.pop("update_env", False)
     wait = kwargs.pop("wait")
     timeout = kwargs.pop("timeout")
+    explicit_port = kwargs.get("port") if _has_arg("--port") else None
+    target_port = explicit_port or settings.port
     pid_path = pid_file(target_port)
 
     with _pid_lock(pid_path) as fd:
         active = _load_running(pid_path)
-        saved = active.get("cmdline") if active else None
+        saved = _read_snapshot(target_port)
+        if saved is None and active:
+            saved = _snapshot_from_active(active)
         if active and not _stop_pid(active["pid"], timeout):
             _error(f"failed to stop previous process (PID {active['pid']}), restart cancelled")
             return
         if active:
             _clear_pid_file(fd)
-            if explicit_dir is None:
-                _apply_data_dir(active.get("data_dir"))
             time.sleep(0.3)  # 等待端口释放
 
-        forwarded = _forwarded_server_args(_CURRENT_ARGS)
-        child_argv = (
-            [sys.executable, "-m", "aimocker", "start", "--foreground", *forwarded]
-            if forwarded
-            else (saved or [sys.executable, "-m", "aimocker", "start", "--foreground", "--port", str(target_port)])
-        )
+        items = _server_arg_items(_forwarded_server_args(_CURRENT_ARGS))
+        override_names = {name for name, _ in items if name not in (None, "port", "host", "data_dir")}
+        override_tokens = [token for name, tokens in items if name in override_names for token in tokens]
+        saved_args = saved.get("args", []) if saved else []
+        merged_args = [
+            token for name, tokens in _server_arg_items(saved_args) if name not in override_names for token in tokens
+        ] + override_tokens
+
+        explicit_host = kwargs.get("host")
+        if explicit_host is not None:
+            host = explicit_host
+        elif saved and isinstance(saved.get("host"), str):
+            host = saved["host"]
+        else:
+            host = settings.host
+
+        if explicit_dir is not None:
+            _apply_data_dir(explicit_dir)
+        elif saved and saved.get("data_dir"):
+            _apply_data_dir(saved["data_dir"])
+
+        saved_env = saved.get("env") if saved else None
+        env_base = saved_env if isinstance(saved_env, dict) and not update_env else None
+        cwd = saved.get("cwd") if saved else None
+
+        child_argv = [
+            sys.executable,
+            "-m",
+            "aimocker",
+            "start",
+            "--foreground",
+            "--host",
+            host,
+            "--port",
+            str(target_port),
+            *merged_args,
+        ]
         _spawn_daemon(
             child_argv,
             pid_file=pid_path,
             port=target_port,
             lock_fd=fd,
             wait=wait,
+            env_base=env_base,
+            cwd=cwd,
         )
 
 
@@ -904,7 +1068,8 @@ restart_command = click.Command(
     name="restart",
     callback=_restart,
     params=[*_SERVER_PARAMS, *_RESTART_OPTIONS],
-    help="Restart the background service; without options, reuse the previous config. "
+    help="Restart the background service; reuses the saved startup spec and overrides only the options passed on the "
+    "command line (launch environment and working directory are preserved; --update-env refreshes the environment). "
     "Extra uvicorn options are forwarded; see aimocker --help.",
 )
 status_command = click.Command(

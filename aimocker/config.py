@@ -38,6 +38,11 @@ def pid_file(port: int | None = None, cfg: Settings | None = None) -> Path:
     return DEFAULT_DATA_DIR / str(port or (cfg or settings).port) / "aimocker.pid"
 
 
+def snapshot_file(port: int | None = None, cfg: Settings | None = None) -> Path:
+    """启动规格快照固定在默认根目录，与 PID 文件同目录，stop 后保留供 restart 复用。"""
+    return DEFAULT_DATA_DIR / str(port or (cfg or settings).port) / "aimocker.state.json"
+
+
 def data_dir(cfg: Settings | None = None) -> Path:
     """当前数据目录：cfg.data_dir 优先，否则平台默认目录。"""
     s = cfg or settings
@@ -53,6 +58,11 @@ def instance_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
 
 def media_dir(port: int | None = None, cfg: Settings | None = None) -> Path:
     return instance_dir(port, cfg) / "media"
+
+
+def app_db(port: int | None = None, cfg: Settings | None = None) -> Path:
+    """应用数据库与媒体同实例目录：<data_dir>/<port>/aimocker.db，可扩展其他表。"""
+    return instance_dir(port, cfg) / "aimocker.db"
 
 
 def ensure_media_dir(port: int | None = None, cfg: Settings | None = None) -> str:

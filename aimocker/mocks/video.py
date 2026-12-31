@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 from uuid_utils import uuid7
 
 from aimocker.cache import MediaCache, cache_key
+from aimocker.config import app_db
 from aimocker.mocks.base import BaseMock, MOCK_LABEL, label_font
 from aimocker.utils import (
     Json,
@@ -36,6 +37,7 @@ from aimocker.utils import (
     read_body,
     size_from_body,
 )
+from aimocker.video_store import VideoJobStore, mark_job_active, unmark_job_active
 
 if TYPE_CHECKING:
     from aimocker.config import Settings, VideoConfig
@@ -210,37 +212,60 @@ def create_router(cfg: Settings) -> APIRouter:
     """构建视频路由（OpenAI Videos API 形态）。"""
     router = APIRouter(prefix="/v1", tags=["video"])
     mock = VideoMock(cfg)
-    jobs: dict[str, dict[str, Any]] = {}
+    store = VideoJobStore(app_db(cfg=cfg))
 
     def _run_job(job: dict[str, Any], out: VideoConfig, size: tuple[int, int] | None, seconds: float | None):
         """后台生成视频并更新任务状态。"""
-        job["status"] = "in_progress"
-        job["progress"] = 10
+        job_id = str(job["id"])
+        mark_job_active(job_id)
         try:
-            rel, duration_ms = mock.generate(
-                out=out,
-                size=size,
-                seconds=seconds,
-                on_path=lambda p: job.update(rel=p),
-                cancelled=lambda: bool(job.get("cancel")),
-            )
-            job.update(
-                rel=rel,
-                mime=VIDEO_FORMATS[out.format][0],
-                duration_ms=duration_ms,
-                status="completed",
-                progress=100,
-                completed_at=int(time.time()),
-            )
-        except _GenerationCancelled:
-            return
-        except Exception as exc:
-            job.update(
-                status="failed",
-                progress=100,
-                completed_at=int(time.time()),
-                error={"code": "server_error", "message": str(exc)},
-            )
+            job["status"] = "in_progress"
+            job["progress"] = 10
+            store.update(job)
+
+            def on_path(rel: str) -> None:
+                job["rel"] = rel
+                store.update(job)
+
+            def cancelled() -> bool:
+                return not store.exists(job_id)
+
+            try:
+                rel, duration_ms = mock.generate(
+                    out=out,
+                    size=size,
+                    seconds=seconds,
+                    on_path=on_path,
+                    cancelled=cancelled,
+                )
+                job.update(
+                    rel=rel,
+                    mime=VIDEO_FORMATS[out.format][0],
+                    duration_ms=duration_ms,
+                    status="completed",
+                    progress=100,
+                    completed_at=int(time.time()),
+                )
+                if not store.update(job):
+                    with suppress(OSError):
+                        os.unlink(media_file_path(mock.ensure_media_dir(), rel))
+            except _GenerationCancelled:
+                return
+            except Exception as exc:
+                rel = str(job.get("rel") or "")
+                if rel:
+                    with suppress(OSError):
+                        os.unlink(media_file_path(mock.ensure_media_dir(), rel))
+                job.update(
+                    rel="",
+                    status="failed",
+                    progress=100,
+                    completed_at=int(time.time()),
+                    error={"code": "server_error", "message": str(exc)},
+                )
+                store.update(job)
+        finally:
+            unmark_job_active(job_id)
 
     @router.post("/videos")
     async def videos_create(request: Request) -> Response:
@@ -279,14 +304,13 @@ def create_router(cfg: Settings) -> APIRouter:
             "seconds": seconds_str or "0",
             "prompt": prompt,
             "error": None,
-            "cancel": False,
             "rel": "",
             "mime": VIDEO_FORMATS[out.format][0],
             "duration_ms": duration_ms,
             "headers": headers,
             "input_tokens": in_tokens,
+            "owner_pid": os.getpid(),
         }
-        jobs[job["id"]] = job
         if mock_resp and mock_resp.has_content:
             saved = mock.mock_media(mock_resp, prefix="vid", default_ext=out.format, base_url=base_url)
             if saved:
@@ -298,46 +322,53 @@ def create_router(cfg: Settings) -> APIRouter:
                 job["rel"] = rel
             job.update(status="completed", progress=100, completed_at=int(time.time()))
             mock.trim_media()
+            store.add(job)
             created = _public_job(job)
         else:
+            store.add(job)
             created = _public_job(job)
             threading.Thread(target=_run_job, args=(job, out, size, seconds), daemon=True).start()
         return JSONResponse(status_code=status, content=created, headers=headers)
 
     @router.get("/videos")
     async def videos_list(limit: Annotated[int, Query(ge=1, le=100)] = 20) -> Json:
-        return {"object": "list", "data": [_public_job(j) for j in list(jobs.values())[-limit:]], "has_more": False}
+        return {"object": "list", "data": [_public_job(j) for j in store.list(limit)], "has_more": False}
 
     @router.get("/videos/{video_id}")
     async def videos_get(video_id: str) -> Response:
-        job = jobs.get(video_id)
+        job = store.get(video_id)
         if job is None:
             return mock_error(MockResponse(status_code=404), style="openai")
-        return JSONResponse(content=_public_job(job), headers=job["headers"])
+        return JSONResponse(content=_public_job(job), headers=job.get("headers") or {})
 
     @router.get("/videos/{video_id}/content")
     async def videos_content(video_id: str) -> Response:
-        job = jobs.get(video_id)
+        job = store.get(video_id)
         if job is None:
             return mock_error(MockResponse(status_code=404), style="openai")
         if job["status"] != "completed" or not job["rel"]:
             return mock_error(MockResponse(status_code=409, error={"message": "video is not ready"}), style="openai")
-        raw = media_read_bytes(mock.ensure_media_dir(), job["rel"])
+        try:
+            raw = media_read_bytes(mock.ensure_media_dir(), job["rel"])
+        except OSError:
+            return mock_error(
+                MockResponse(status_code=404, error={"message": "video content not found"}), style="openai"
+            )
         return Response(
             content=raw,
             media_type=job["mime"],
-            headers={"X-Video-Duration-Ms": str(job["duration_ms"]), **job["headers"]},
+            headers={"X-Video-Duration-Ms": str(job["duration_ms"]), **(job.get("headers") or {})},
         )
 
     @router.delete("/videos/{video_id}")
     async def videos_delete(video_id: str) -> Response:
-        job = jobs.pop(video_id, None)
+        job = store.delete(video_id)
         if job is None:
             return mock_error(MockResponse(status_code=404), style="openai")
-        job["cancel"] = True
-        if job["rel"]:
+        rel = str(job.get("rel") or "")
+        if rel:
             with suppress(OSError):
-                os.unlink(media_file_path(mock.ensure_media_dir(), job["rel"]))
+                os.unlink(media_file_path(mock.ensure_media_dir(), rel))
         return JSONResponse(content={"id": video_id, "object": "video.deleted", "deleted": True})
 
     return router

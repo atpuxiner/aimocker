@@ -229,10 +229,166 @@ def test_instance_paths_are_port_scoped(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert config.instance_dir() == data / "8900"
     assert config.pid_file() == root / "8900" / "aimocker.pid"
     assert config.pid_file(8902) == root / "8902" / "aimocker.pid"
+    assert config.snapshot_file() == root / "8900" / "aimocker.state.json"
+    assert config.snapshot_file(8902) == root / "8902" / "aimocker.state.json"
     assert config.log_dir(8901) == data / "8901" / "logs"
     assert config.daemon_log_file(8901) == data / "8901" / "logs" / "aimocker.log"
     assert config.media_dir() == data / "8900" / "media"
     assert config.media_dir(8901) == data / "8901" / "media"
+    assert config.app_db() == data / "8900" / "aimocker.db"
+    assert config.app_db(8901) == data / "8901" / "aimocker.db"
+
+
+def test_snapshot_args_excludes_locator_fields() -> None:
+    argv = [
+        sys.executable,
+        "-m",
+        "aimocker",
+        "start",
+        "--foreground",
+        "--data-dir",
+        "D",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8901",
+        "--workers",
+        "2",
+        "--image-config",
+        '{"format": "jpg"}',
+    ]
+    assert cli._snapshot_args(argv) == ["--workers", "2", "--image-config", '{"format": "jpg"}']
+
+
+def test_snapshot_roundtrip_and_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from aimocker import config
+
+    monkeypatch.setattr(config, "DEFAULT_DATA_DIR", tmp_path)
+    data = {
+        "version": 1,
+        "host": "127.0.0.1",
+        "port": 8901,
+        "data_dir": str(tmp_path),
+        "args": ["--workers", "2"],
+        "env": {"A": "1"},
+        "cwd": str(tmp_path),
+    }
+    cli._write_snapshot(8901, data)
+    assert cli._read_snapshot(8901) == data
+    path = config.snapshot_file(8901)
+    for raw in ("{bad", "[]", '{"args": "no"}', '{"args": [], "env": {"A": 1}}', '{"args": [], "host": 1}'):
+        path.write_text(raw, encoding="utf-8")
+        assert cli._read_snapshot(8901) is None, raw
+    path.unlink()
+    assert cli._read_snapshot(8901) is None
+
+
+def test_restart_merges_saved_spec_and_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from aimocker import config
+
+    monkeypatch.setattr(config, "DEFAULT_DATA_DIR", tmp_path / "default")
+    monkeypatch.setattr(config.settings, "port", 8900)
+    monkeypatch.setattr(config.settings, "host", "0.0.0.0")
+    monkeypatch.setattr(config.settings, "data_dir", "")
+    saved_dir = str(tmp_path / "data")
+    saved_cwd = tmp_path / "work"
+    saved_cwd.mkdir()
+    saved_env = {"AIMOCKER_IMAGE_CONFIG": '{"width": 64}', "AIMOCKER_TEST_ENV": "old"}
+    cli._write_snapshot(
+        8900,
+        {
+            "version": 1,
+            "host": "127.0.0.1",
+            "port": 8900,
+            "data_dir": saved_dir,
+            "args": ["--image-config", '{"format": "webp"}', "--workers", "2", "--cache-limit", "150"],
+            "env": saved_env,
+            "cwd": str(saved_cwd),
+        },
+    )
+    captured: list[dict[str, object]] = []
+
+    def fake_spawn(child_argv: object, **kwargs: object) -> None:
+        captured.append({"argv": list(child_argv), **kwargs})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "_spawn_daemon", fake_spawn)
+    monkeypatch.setattr(cli, "_load_running", lambda path: None)
+
+    monkeypatch.setattr(cli, "_CURRENT_ARGS", ["restart", "--port", "8900"])
+    cli._restart(port=8900, host=None, data_dir=None, wait=0, timeout=1, update_env=False)
+    first = captured[-1]
+    argv = first["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+    assert argv[argv.index("--port") + 1] == "8900"
+    assert argv.count("--port") == 1
+    assert '{"format": "webp"}' in argv and "2" in argv and "150" in argv
+    assert first["env_base"] == saved_env
+    assert first["cwd"] == str(saved_cwd)
+    assert config.settings.data_dir == saved_dir
+
+    monkeypatch.setattr(
+        cli,
+        "_CURRENT_ARGS",
+        [
+            "restart",
+            "--port",
+            "8900",
+            "--host",
+            "0.0.0.0",
+            "--image-config",
+            '{"format": "jpg"}',
+            "--media-limit",
+            "500",
+        ],
+    )
+    cli._restart(port=8900, host="0.0.0.0", data_dir=None, wait=0, timeout=1, update_env=False)
+    argv = captured[-1]["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--host") + 1] == "0.0.0.0"
+    assert argv.count("--image-config") == 1
+    assert '{"format": "jpg"}' in argv and '{"format": "webp"}' not in argv
+    assert "--workers" in argv and "--cache-limit" in argv
+    assert argv[argv.index("--media-limit") + 1] == "500"
+
+    new_dir = str(tmp_path / "newdata")
+    monkeypatch.setattr(cli, "_CURRENT_ARGS", ["restart", "--port", "8900", "--update-env", "--data-dir", new_dir])
+    monkeypatch.setenv("AIMOCKER_TEST_ENV", "new")
+    cli._restart(port=8900, host=None, data_dir=new_dir, wait=0, timeout=1, update_env=True)
+    assert captured[-1]["env_base"] is None
+    assert config.settings.data_dir == new_dir
+
+
+def test_spawn_daemon_writes_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from aimocker import config
+
+    monkeypatch.setattr(config, "DEFAULT_DATA_DIR", tmp_path / "default")
+    monkeypatch.setattr(config.settings, "data_dir", str(tmp_path / "data"))
+    monkeypatch.setattr(config.settings, "port", 8902)
+    monkeypatch.setenv("AIMOCKER_TEST_ENV", "launched")
+
+    class FakeProc:
+        pid = 43210
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *args, **kwargs: FakeProc())
+    pid_path = config.pid_file(8902)
+    with cli._pid_lock(pid_path) as fd:
+        cli._spawn_daemon(
+            [sys.executable, "-m", "aimocker", "start", "--foreground", "--port", "8902", "--workers", "2"],
+            pid_file=pid_path,
+            port=8902,
+            lock_fd=fd,
+            wait=0,
+        )
+    snapshot = cli._read_snapshot(8902)
+    assert snapshot is not None
+    assert snapshot["port"] == 8902
+    assert snapshot["host"] == config.settings.host
+    assert snapshot["data_dir"] == str(config.data_dir())
+    assert snapshot["args"] == ["--workers", "2"]
+    assert snapshot["env"]["AIMOCKER_TEST_ENV"] == "launched"
+    assert "AIMOCKER_DAEMON_LOG" not in snapshot["env"]
+    assert snapshot["cwd"] == os.getcwd()
 
 
 def test_rotating_file_stream_rotates_and_caps_backups(tmp_path: Path) -> None:

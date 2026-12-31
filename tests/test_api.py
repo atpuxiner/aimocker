@@ -13,6 +13,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,7 +30,16 @@ from PIL import Image
 
 from aimocker.app import create_app
 from aimocker.cache import MediaCache
-from aimocker.config import AudioConfig, ImageConfig, Settings, TextConfig, VideoConfig, cache_dir, media_dir
+from aimocker.config import (
+    AudioConfig,
+    ImageConfig,
+    Settings,
+    TextConfig,
+    VideoConfig,
+    cache_dir,
+    media_dir,
+    app_db,
+)
 from aimocker.mocks.audio import AudioMock
 from aimocker.mocks.image import ImageMock
 from aimocker.mocks.text import TextMock
@@ -1608,6 +1618,229 @@ def test_media_limit_trim(tmp_path: Path) -> None:
     check(legacy_file.exists(), "旧子目录文件不应参与统计或清理")
     rel = media_rel_path("img", "png")
     check(rel.startswith("img_") and rel.endswith(".png") and "/" not in rel, f"媒体路径应为平铺：{rel}")
+
+
+def test_video_jobs_persist_across_restart(tmp_path: Path) -> None:
+    """视频任务持久化到实例目录，重建应用后仍可查询、下载与删除。"""
+    cfg = Settings(
+        data_dir=str(tmp_path / "data"),
+        port=18988,
+        video_config=VideoConfig(width=64, height=64, fps=4, frames=8),
+    )
+    with TestClient(create_app(cfg)) as client:
+        r = client.post("/v1/videos", json={"prompt": "persist"})
+        check(r.status_code == 200, f"创建视频任务失败：{r.status_code} {r.text[:200]}")
+        vid = r.json()["id"]
+        deadline = time.monotonic() + 10
+        job = {}
+        while time.monotonic() < deadline:
+            job = client.get(f"/v1/videos/{vid}").json()
+            if job["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        check(job.get("status") == "completed", f"视频任务未完成：{job}")
+    check(app_db(cfg=cfg).is_file(), "未在实例目录生成 aimocker.db")
+    with TestClient(create_app(cfg)) as client:
+        g = client.get(f"/v1/videos/{vid}")
+        check(
+            g.status_code == 200 and g.json()["status"] == "completed",
+            f"重启后查询任务失败：{g.status_code} {g.text[:200]}",
+        )
+        lst = client.get("/v1/videos").json()
+        check(any(j["id"] == vid for j in lst["data"]), "重启后任务列表缺少任务")
+        m = client.get(f"/v1/videos/{vid}/content")
+        check(m.status_code == 200 and b"ftyp" in m.content, f"重启后下载视频失败：{m.status_code}")
+        d = client.delete(f"/v1/videos/{vid}")
+        check(d.status_code == 200, "重启后删除任务失败")
+    with TestClient(create_app(cfg)) as client:
+        check(client.get(f"/v1/videos/{vid}").status_code == 404, "删除后重启仍可查询")
+
+
+def test_video_jobs_recover_on_startup(tmp_path: Path) -> None:
+    """启动恢复：中断任务标记失败并清理半成品，媒体缺失的已完成任务被移除。"""
+    from aimocker.video_store import VideoJobStore
+
+    cfg = Settings(data_dir=str(tmp_path / "data"), port=18987)
+    media = media_dir(cfg=cfg)
+    media.mkdir(parents=True, exist_ok=True)
+    partial = media / "vid_partial.mp4"
+    partial.write_bytes(b"partial")
+    valid = media / "vid_valid.mp4"
+    valid.write_bytes(b"valid")
+    base = {
+        "model": "mock-video",
+        "progress": 0,
+        "created_at": int(time.time()),
+        "completed_at": None,
+        "expires_at": None,
+        "size": "64x64",
+        "seconds": "1",
+        "prompt": "p",
+        "error": None,
+        "rel": "",
+        "mime": "video/mp4",
+        "duration_ms": 1000,
+        "headers": {},
+        "input_tokens": 1,
+        "owner_pid": 0,
+    }
+    store = VideoJobStore(app_db(cfg=cfg))
+    store.add({**base, "id": "video_interrupted", "status": "in_progress", "progress": 10, "rel": "vid_partial.mp4"})
+    store.add({**base, "id": "video_missing", "status": "completed", "progress": 100, "rel": "vid_gone.mp4"})
+    store.add({**base, "id": "video_valid", "status": "completed", "progress": 100, "rel": "vid_valid.mp4"})
+    store.close()
+    with TestClient(create_app(cfg)) as client:
+        g = client.get("/v1/videos/video_interrupted")
+        check(g.status_code == 200, f"中断任务查询失败：{g.status_code}")
+        job = g.json()
+        check(job["status"] == "failed" and job["progress"] == 100, f"中断任务未标记失败：{job}")
+        check(job["error"] and job["error"]["code"] == "server_error", f"中断任务错误信息异常：{job['error']}")
+        check(not partial.exists(), "中断任务半成品文件未清理")
+        check(client.get("/v1/videos/video_interrupted/content").status_code == 409, "中断任务内容应返回 409")
+        check(client.get("/v1/videos/video_missing").status_code == 404, "媒体缺失的已完成任务未清理")
+        ok = client.get("/v1/videos/video_valid")
+        check(ok.status_code == 200 and ok.json()["status"] == "completed", "正常已完成任务被误清理")
+        m = client.get("/v1/videos/video_valid/content")
+        check(m.status_code == 200 and m.content == b"valid", "正常任务内容下载失败")
+
+
+def test_video_jobs_shared_between_instances(tmp_path: Path) -> None:
+    """多实例（多 worker）共享任务数据库：可跨实例查询、下载与删除。"""
+    cfg = Settings(data_dir=str(tmp_path / "data"), port=18986)
+    with TestClient(create_app(cfg)) as a, TestClient(create_app(cfg)) as b:
+        payload = {"prompt": "shared", "mock_response": {"content": "data:video/mp4;base64,AAAA"}}
+        r = a.post("/v1/videos", json=payload)
+        check(r.status_code == 200, f"创建模拟视频任务失败：{r.status_code} {r.text[:200]}")
+        vid = r.json()["id"]
+        g = b.get(f"/v1/videos/{vid}")
+        check(g.status_code == 200 and g.json()["status"] == "completed", f"跨实例查询失败：{g.status_code}")
+        lst = b.get("/v1/videos").json()
+        check(any(j["id"] == vid for j in lst["data"]), "跨实例列表缺少任务")
+        m = b.get(f"/v1/videos/{vid}/content")
+        check(
+            m.status_code == 200 and m.content == b"\x00\x00\x00",
+            f"跨实例下载失败：{m.status_code} {m.content!r}",
+        )
+        files = [p for p in media_dir(cfg=cfg).iterdir() if p.is_file()]
+        check(len(files) == 1, f"媒体文件异常：{files}")
+        files[0].unlink()
+        missing = b.get(f"/v1/videos/{vid}/content")
+        check(missing.status_code == 404, f"媒体缺失时应返回 404：{missing.status_code}")
+        d = b.delete(f"/v1/videos/{vid}")
+        check(d.status_code == 200, "跨实例删除失败")
+        check(a.get(f"/v1/videos/{vid}").status_code == 404, "跨实例删除后仍可查询")
+
+
+def test_video_job_cancel_across_instances(tmp_path: Path) -> None:
+    """跨实例删除运行中的任务会中止后台生成并清理媒体文件。"""
+    cfg = Settings(
+        data_dir=str(tmp_path / "data"),
+        port=18985,
+        video_config=VideoConfig(width=64, height=64, fps=24, frames=24),
+    )
+    with TestClient(create_app(cfg)) as a, TestClient(create_app(cfg)) as b:
+        r = a.post("/v1/videos", json={"prompt": "cancel me"})
+        check(r.status_code == 200, f"创建任务失败：{r.status_code}")
+        vid = r.json()["id"]
+        d = b.delete(f"/v1/videos/{vid}")
+        check(d.status_code == 200, f"跨实例删除失败：{d.status_code}")
+
+        def media_files() -> list[Path]:
+            path = media_dir(cfg=cfg)
+            return [p for p in path.iterdir() if p.is_file()] if path.is_dir() else []
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if a.get(f"/v1/videos/{vid}").status_code == 404 and not media_files():
+                break
+            time.sleep(0.05)
+        check(a.get(f"/v1/videos/{vid}").status_code == 404, "跨实例删除后任务复活")
+        check(not media_files(), f"取消后仍残留媒体文件：{media_files()}")
+
+
+def test_video_jobs_store_falls_back_to_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite 不可用时降级内存存储，接口仍可用。"""
+    import aimocker.video_store as video_store
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("sqlite unavailable")
+
+    monkeypatch.setattr(video_store.sqlite3, "connect", fail)
+    cfg = Settings(data_dir=str(tmp_path / "data"), port=18984)
+    with TestClient(create_app(cfg)) as client:
+        payload = {"prompt": "mem", "mock_response": {"content": "data:video/mp4;base64,AAAA"}}
+        r = client.post("/v1/videos", json=payload)
+        check(r.status_code == 200, f"降级模式创建失败：{r.status_code} {r.text[:200]}")
+        vid = r.json()["id"]
+        g = client.get(f"/v1/videos/{vid}")
+        check(g.status_code == 200 and g.json()["status"] == "completed", "降级模式查询失败")
+        d = client.delete(f"/v1/videos/{vid}")
+        check(d.status_code == 200, "降级模式删除失败")
+    check(not app_db(cfg=cfg).exists(), "降级模式不应创建数据库文件")
+
+
+def test_video_job_store_concurrent_access(tmp_path: Path) -> None:
+    """多连接并发初始化、写入与删除同一数据库时保持一致。"""
+    from aimocker.video_store import VideoJobStore
+
+    db_path = app_db(cfg=Settings(data_dir=str(tmp_path / "data"), port=18980))
+    errors: list[BaseException] = []
+
+    def base_job(job_id: str) -> dict[str, Any]:
+        return {
+            "id": job_id,
+            "model": "mock-video",
+            "status": "queued",
+            "progress": 0,
+            "created_at": int(time.time()),
+            "completed_at": None,
+            "expires_at": None,
+            "size": "64x64",
+            "seconds": "1",
+            "prompt": "p",
+            "error": None,
+            "rel": "",
+            "mime": "video/mp4",
+            "duration_ms": 1000,
+            "headers": {},
+            "input_tokens": 1,
+            "owner_pid": 0,
+        }
+
+    def seed(index: int) -> None:
+        try:
+            store = VideoJobStore(db_path)
+            job = base_job(f"video_{index}")
+            store.add(job)
+            store.update({**job, "status": "completed", "progress": 100})
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=seed, args=(i,)) for i in range(12)]
+    for pick in threads:
+        pick.start()
+    for pick in threads:
+        pick.join()
+    check(not errors, f"并发写入异常：{errors}")
+    reader = VideoJobStore(db_path)
+    jobs = reader.all()
+    check(len(jobs) == 12 and all(j["status"] == "completed" for j in jobs), f"并发写入结果不完整：{len(jobs)}")
+    target = jobs[0]["id"]
+    deleted: list[dict[str, Any] | None] = []
+    lock = threading.Lock()
+
+    def remove() -> None:
+        result = VideoJobStore(db_path).delete(target)
+        with lock:
+            deleted.append(result)
+
+    threads = [threading.Thread(target=remove) for _ in range(8)]
+    for pick in threads:
+        pick.start()
+    for pick in threads:
+        pick.join()
+    check(sum(item is not None for item in deleted) == 1, f"并发删除应仅一个成功：{deleted}")
+    check(len(reader.all()) == 11, "并发删除后记录数异常")
 
 
 def test_media_limit_via_mock_and_startup(tmp_path: Path) -> None:
