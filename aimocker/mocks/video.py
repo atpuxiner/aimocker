@@ -37,7 +37,7 @@ from aimocker.utils import (
     read_body,
     size_from_body,
 )
-from aimocker.video_store import VideoJobStore, mark_job_active, unmark_job_active
+from aimocker.video_store import VideoJobStore, job_media_missing, mark_job_active, unmark_job_active
 
 if TYPE_CHECKING:
     from aimocker.config import Settings, VideoConfig
@@ -334,23 +334,32 @@ def create_router(cfg: Settings) -> APIRouter:
     async def videos_list(limit: Annotated[int, Query(ge=1, le=100)] = 20) -> Json:
         return {"object": "list", "data": [_public_job(j) for j in store.list(limit)], "has_more": False}
 
+    def _drop_if_missing(job: dict[str, Any] | None, video_id: str) -> dict[str, Any] | None:
+        """已完成任务的媒体文件缺失时顺手删除记录，避免返回不可下载的任务。"""
+        if job is not None and job.get("status") == "completed" and job_media_missing(job, mock.ensure_media_dir()):
+            store.delete(video_id)
+            return None
+        return job
+
     @router.get("/videos/{video_id}")
     async def videos_get(video_id: str) -> Response:
-        job = store.get(video_id)
+        job = _drop_if_missing(store.get(video_id), video_id)
         if job is None:
             return mock_error(MockResponse(status_code=404), style="openai")
         return JSONResponse(content=_public_job(job), headers=job.get("headers") or {})
 
     @router.get("/videos/{video_id}/content")
     async def videos_content(video_id: str) -> Response:
-        job = store.get(video_id)
+        job = _drop_if_missing(store.get(video_id), video_id)
         if job is None:
             return mock_error(MockResponse(status_code=404), style="openai")
         if job["status"] != "completed" or not job["rel"]:
             return mock_error(MockResponse(status_code=409, error={"message": "video is not ready"}), style="openai")
         try:
             raw = media_read_bytes(mock.ensure_media_dir(), job["rel"])
-        except OSError:
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError):
+                store.delete(video_id)
             return mock_error(
                 MockResponse(status_code=404, error={"message": "video content not found"}), style="openai"
             )

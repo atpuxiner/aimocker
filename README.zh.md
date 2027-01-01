@@ -67,7 +67,7 @@ aimocker status / stop / restart           # 管理后台服务（--port 指定�
 - 启动默认配置：`start` / `restart` 传 `--text-config` / `--image-config` / `--audio-config` / `--video-config`（JSON 字符串），或设 `AIMOCKER_TEXT_CONFIG` / `AIMOCKER_IMAGE_CONFIG` / `AIMOCKER_AUDIO_CONFIG` / `AIMOCKER_VIDEO_CONFIG`。例：`aimocker start --image-config '{"format": "webp", "width": 256}'`。
 - 默认输出：图片直接返回 `b64_json`、音频直接返回音频字节、视频后台生成并通过 `GET /v1/videos/{id}/content` 下载；图片/音频设置 `output_config.response_format=url`（或顶层 `response_format=url`）可改为返回由 `/v1/media` 提供的 JSON `url`。音频响应含 `X-Audio-Duration-Ms`，视频创建/下载响应含 `X-Video-Duration-Ms`。
 - 生成缓存：视频与 mp3 / opus / aac / flac 音频按生成参数缓存在平台默认数据目录的 `cache/` 下（跨端口与自定义数据目录共享；每类达到 `--cache-limit` / `AIMOCKER_CACHE_LIMIT` 上限时删除最旧一半，范围 100-10000，默认音频、视频各 200 条），相同参数直接复用缓存；图片、wav、pcm 按需生成不缓存。
-- 媒体限制：媒体文件平铺存放在 `<data_dir>/<port>/media/` 下，达到 `--media-limit` / `AIMOCKER_MEDIA_LIMIT`（范围 100-10000，默认每实例 2000 个）时删除最旧一半。
+- 媒体限制：媒体文件平铺存放在 `<data_dir>/<port>/media/` 下，达到 `--media-limit` / `AIMOCKER_MEDIA_LIMIT`（范围 100-10000，默认每实例 2000 个）时删除最旧一半，同时清理任务库中媒体已删除的已完成视频任务。
 - 请求示例：`{"prompt": "一只猫", "output_config": {"format": "webp"}}`。
 
 ## 模拟响应（mock_response）

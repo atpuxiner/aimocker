@@ -1649,12 +1649,74 @@ def test_media_limit_trim(tmp_path: Path) -> None:
     for path, stamp in entries:
         path.write_bytes(b"x")
         os.utime(path, ns=(stamp, stamp))
-    trim_media_files(root, 4)
+    removed = trim_media_files(root, 4)
+    check(set(removed) == {"img_old1.png", "img_old2.png"}, f"裁剪返回值异常：{removed}")
     names = {p.name for p in root.iterdir() if p.is_file()}
     check(names == {"img_old3.png", "img_new1.png"}, f"平铺媒体清理异常：{names}")
     check(legacy_file.exists(), "旧子目录文件不应参与统计或清理")
     rel = media_rel_path("img", "png")
     check(rel.startswith("img_") and rel.endswith(".png") and "/" not in rel, f"媒体路径应为平铺：{rel}")
+
+
+def test_trim_media_prunes_completed_video_jobs(tmp_path: Path) -> None:
+    """媒体裁剪删除视频文件后，SQLite 中已完成的关联任务同步清理。"""
+    from aimocker.video_store import VideoJobStore
+
+    cfg = Settings(data_dir=str(tmp_path / "prune"), port=18994, media_limit=100)
+    root = media_dir(cfg=cfg)
+    root.mkdir(parents=True)
+    base = time.time_ns()
+    for i in range(100):
+        path = root / f"f_{i:03d}.bin"
+        path.write_bytes(b"x")
+        stamp = base - (100 - i) * 10**9
+        os.utime(path, ns=(stamp, stamp))
+    store = VideoJobStore(app_db(cfg=cfg))
+    store.add({"id": "vid_old", "status": "completed", "rel": "f_000.bin", "created_at": 1})
+    store.add({"id": "vid_new", "status": "completed", "rel": "f_099.bin", "created_at": 2})
+    store.add({"id": "vid_running", "status": "in_progress", "rel": "f_001.bin", "created_at": 3})
+    store.close()
+    VideoMock(cfg).trim_media()
+    check(not (root / "f_000.bin").exists(), "旧媒体文件应被裁剪")
+    store = VideoJobStore(app_db(cfg=cfg))
+    try:
+        check(store.get("vid_old") is None, "媒体已裁剪的已完成任务应从 SQLite 清理")
+        check(store.get("vid_new") is not None, "媒体仍存在的已完成任务不应被清理")
+        check(store.get("vid_running") is not None, "进行中的任务不应被清理")
+    finally:
+        store.close()
+
+
+def test_video_missing_media_row_removed_on_access(tmp_path: Path) -> None:
+    """已完成视频的媒体文件缺失时，访问详情或内容会返回 404 并清理任务记录。"""
+    from aimocker.video_store import VideoJobStore
+
+    cfg = Settings(data_dir=str(tmp_path / "lazy"), port=18993)
+    payload = {"prompt": "cat", "mock_response": {"content": "data:video/mp4;base64,AAAA"}}
+    with TestClient(create_app(cfg)) as client:
+        created = client.post("/v1/videos", json=payload)
+        check(created.status_code == 200, f"创建视频任务异常：{created.status_code} {created.text[:200]}")
+        job_id = created.json()["id"]
+        files = [p for p in media_dir(cfg=cfg).iterdir() if p.is_file()]
+        check(len(files) == 1, f"媒体文件数量异常：{files}")
+        files[0].unlink()
+        response = client.get(f"/v1/videos/{job_id}")
+        check(response.status_code == 404, f"媒体缺失的任务详情应 404，实际 {response.status_code}")
+        store = VideoJobStore(app_db(cfg=cfg))
+        try:
+            check(store.get(job_id) is None, "媒体缺失的已完成任务记录应被删除")
+        finally:
+            store.close()
+
+        created = client.post("/v1/videos", json=payload)
+        check(created.status_code == 200, f"创建视频任务异常：{created.status_code} {created.text[:200]}")
+        job_id = created.json()["id"]
+        for path in media_dir(cfg=cfg).iterdir():
+            if path.is_file():
+                path.unlink()
+        content = client.get(f"/v1/videos/{job_id}/content")
+        check(content.status_code == 404, f"媒体缺失的视频内容应 404，实际 {content.status_code}")
+        check(client.get(f"/v1/videos/{job_id}").status_code == 404, "内容缺失后任务记录应同步移除")
 
 
 def test_video_jobs_persist_across_restart(tmp_path: Path) -> None:
@@ -1763,9 +1825,13 @@ def test_video_jobs_shared_between_instances(tmp_path: Path) -> None:
         files[0].unlink()
         missing = b.get(f"/v1/videos/{vid}/content")
         check(missing.status_code == 404, f"媒体缺失时应返回 404：{missing.status_code}")
-        d = b.delete(f"/v1/videos/{vid}")
+        check(a.get(f"/v1/videos/{vid}").status_code == 404, "媒体缺失后任务记录应同步清理")
+        r2 = a.post("/v1/videos", json=payload)
+        check(r2.status_code == 200, f"创建第二个模拟视频任务失败：{r2.status_code}")
+        vid2 = r2.json()["id"]
+        d = b.delete(f"/v1/videos/{vid2}")
         check(d.status_code == 200, "跨实例删除失败")
-        check(a.get(f"/v1/videos/{vid}").status_code == 404, "跨实例删除后仍可查询")
+        check(a.get(f"/v1/videos/{vid2}").status_code == 404, "跨实例删除后仍可查询")
 
 
 def test_video_job_cancel_across_instances(tmp_path: Path) -> None:

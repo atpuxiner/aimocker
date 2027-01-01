@@ -266,6 +266,31 @@ class VideoJobStore:
                 self._opened = False
 
 
+def job_media_missing(job: dict[str, Any], media_root: str | Path) -> bool:
+    """判断已完成任务关联的媒体文件是否已缺失。"""
+    rel = str(job.get("rel") or "")
+    return not rel or not (Path(media_root) / rel).is_file()
+
+
+def prune_completed_jobs(db_path: str | Path, media_root: str | Path) -> int:
+    """清理已完成但媒体文件缺失的任务记录，返回删除数量（媒体裁剪后运行时同步）。"""
+    path = Path(db_path)
+    if not path.exists():
+        return 0
+    store = VideoJobStore(path)
+    removed = 0
+    try:
+        for job in store.all():
+            if job.get("status") != "completed" or not job_media_missing(job, media_root):
+                continue
+            job_id = str(job.get("id") or "")
+            if job_id and store.delete(job_id) is not None:
+                removed += 1
+    finally:
+        store.close()
+    return removed
+
+
 def recover_jobs(db_path: str | Path, media_root: str | Path) -> None:
     """启动恢复：中断任务标记失败并清半成品；已完成但媒体缺失的任务记录移除。"""
     path = Path(db_path)
@@ -301,9 +326,7 @@ def recover_jobs(db_path: str | Path, media_root: str | Path) -> None:
                     rel="",
                 )
                 store.update(job)
-            elif status == "completed":
-                rel = str(job.get("rel") or "")
-                if not rel or not (media / rel).is_file():
-                    store.delete(job_id)
+            elif status == "completed" and job_media_missing(job, media):
+                store.delete(job_id)
     finally:
         store.close()

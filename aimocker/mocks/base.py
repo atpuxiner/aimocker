@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Literal
 from fastapi.responses import JSONResponse
 from PIL import ImageFont
 
-from aimocker.config import ensure_media_dir
+from aimocker.config import app_db, ensure_media_dir, media_dir
 from aimocker.utils import MockResponse, Json, mock_error, mock_response_from, mock_save_media, trim_media_files
+from aimocker.video_store import prune_completed_jobs
 
 if TYPE_CHECKING:
     from aimocker.config import Settings
@@ -34,8 +35,10 @@ class BaseMock[T](ABC):
         return ensure_media_dir(cfg=self.cfg)
 
     def trim_media(self) -> None:
-        """媒体文件达到上限时删除最旧一半。"""
-        trim_media_files(self.ensure_media_dir(), self.cfg.media_limit)
+        """媒体文件达到上限时删除最旧一半，并清理已失去媒体的已完成视频任务。"""
+        removed = trim_media_files(self.ensure_media_dir(), self.cfg.media_limit)
+        if removed:
+            prune_completed_jobs(app_db(cfg=self.cfg), media_dir(cfg=self.cfg))
 
     @abstractmethod
     def generate(self) -> T:

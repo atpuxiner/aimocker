@@ -247,21 +247,21 @@ def media_file_path(media_dir: str, rel: str) -> str:
     return path
 
 
-def trim_media_files(media_dir: str | Path, limit: int) -> None:
-    """媒体文件达到上限时只统计平铺文件并删除最旧一半。"""
+def trim_media_files(media_dir: str | Path, limit: int) -> list[str]:
+    """媒体文件达到上限时只统计平铺文件并删除最旧一半，返回实际删除的文件名。"""
     if limit <= 0:
-        return
+        return []
     root = Path(media_dir)
     with _MEDIA_LOCK:
         try:
             if len(os.listdir(root)) < limit:
-                return
+                return []
             with os.scandir(root) as entries:
                 files = [entry for entry in entries if entry.is_file()]
         except OSError:
-            return
+            return []
         if len(files) < limit:
-            return
+            return []
         stats: list[tuple[int, str]] = []
         for entry in files:
             with suppress(OSError):
@@ -269,11 +269,16 @@ def trim_media_files(media_dir: str | Path, limit: int) -> None:
         keep = (limit + 1) // 2
         overflow = len(stats) - keep
         if overflow <= 0:
-            return
+            return []
         stats.sort(key=lambda item: item[0])
+        removed: list[str] = []
         for _, path in stats[:overflow]:
-            with suppress(OSError):
+            try:
                 os.unlink(path)
+            except OSError:
+                continue
+            removed.append(Path(path).name)
+        return removed
 
 
 def media_read_bytes(media_dir: str, rel: str, *, remove: bool = False) -> bytes:
